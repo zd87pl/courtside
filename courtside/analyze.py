@@ -270,6 +270,52 @@ def _replay(out_dir: Path) -> int:
     return 0
 
 
+def _clips_only(out_dir: Path, video_override: str | None, pre_s: float, post_s: float,
+                max_error_clips: int = 0) -> int:
+    """Pre-cut replayable error clips for an existing session directory - zero model calls."""
+    from .clips import (
+        ClipCache, build_error_catalog, clamp_pad, resolve_source_video,
+        select_errors_for_precut, session_duration,
+    )
+
+    doc_path = out_dir / "session.json"
+    if not doc_path.is_file():
+        _log(f"no session.json in {out_dir} - nothing to cut")
+        return 1
+    try:
+        require_tools()
+    except RuntimeError as e:
+        _log(f"error: {e}")
+        return 2
+
+    session_doc = json.loads(doc_path.read_text())
+    if not isinstance(session_doc, dict):
+        _log(f"unsupported session.json format in {out_dir}")
+        return 1
+    source = Path(video_override).expanduser().resolve() if video_override else resolve_source_video(
+        out_dir, session_doc, [out_dir.parent, Path.cwd()],
+    )
+    if source is None or not source.is_file():
+        _log(f"error: source video not found for {out_dir} (pass the video path explicitly)")
+        return 2
+
+    pre = clamp_pad(pre_s, 3.0)
+    post = clamp_pad(post_s, 3.0)
+    errors = build_error_catalog(session_doc, pre_s=pre, post_s=post)
+    if not errors:
+        _log("no marked errors found in session.json")
+        return 0
+    selected = select_errors_for_precut(errors, max_error_clips)
+    _log(f"cutting {len(selected)} error clip(s) (-{pre:.1f}s / +{post:.1f}s) from {source.name} ...")
+    cache = ClipCache()
+    results = cache.precut_errors(
+        out_dir, source, selected, pre_s=pre, post_s=post,
+        video_duration_s=session_duration(session_doc), log=_log,
+    )
+    _log(f"done: {len(results)}/{len(selected)} clips ready in {out_dir / 'error_clips'}")
+    return 0 if results else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="courtside", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -300,6 +346,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--resume", action="store_true", help="skip clips whose clip_NNN.json already exists")
     p.add_argument("--from-dir", type=Path, default=None,
                    help="re-render reports from a previous run dir (no model)")
+    p.add_argument("--clips-only", type=Path, default=None, metavar="DIR",
+                   help="pre-cut +/- error replay clips for an existing session dir (no model)")
+    p.add_argument("--error-clips", action="store_true",
+                   help="pre-cut +/- replay MP4 clips for every marked error into error_clips/")
+    p.add_argument("--clip-pre", type=float, default=3.0, metavar="SEC",
+                   help="seconds before each error in replay clips (default: 3.0)")
+    p.add_argument("--clip-post", type=float, default=3.0, metavar="SEC",
+                   help="seconds after each error in replay clips (default: 3.0)")
+    p.add_argument("--max-error-clips", type=int, default=0, metavar="N",
+                   help="cap pre-cut error clips (0 = all; highest severity first when capped)")
     p.add_argument("--prefetch", metavar="MODEL", default=None,
                    help="download a model's weights to the HF cache and exit")
     p.add_argument("--download-dir", type=Path, default=None,
@@ -338,8 +394,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_dir:
         return _replay(args.from_dir)
 
+    if args.clips_only:
+        return _clips_only(args.clips_only, args.video, args.clip_pre, args.clip_post,
+                           max_error_clips=max(0, args.max_error_clips))
+
     if args.video is None:
-        p.error("video is required (or use --from-dir DIR / --prefetch MODEL)")
+        p.error("video is required (or use --from-dir DIR / --clips-only DIR / --prefetch MODEL)")
 
     if is_url(args.video):
         if args.offline:
@@ -697,6 +757,8 @@ def main(argv: list[str] | None = None) -> int:
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             run_stats=run_stats, facts=facts, clips=clip_records,
         )
+        if not os.environ.get("COURTSIDE_JOB_ID"):
+            session_doc["source_video"] = str(video)
         if moments:
             session_doc["moments"] = moments
         if contact_quality:
@@ -705,6 +767,30 @@ def main(argv: list[str] | None = None) -> int:
             session_doc["serve_return"] = serve_return
         if error_matrix:
             session_doc["error_matrix"] = error_matrix
+        from .clips import ClipCache, build_error_catalog, clamp_pad, select_errors_for_precut
+        pre = clamp_pad(args.clip_pre, 3.0)
+        post = clamp_pad(args.clip_post, 3.0)
+        err_events = build_error_catalog(session_doc, pre_s=pre, post_s=post)
+        if err_events:
+            if args.error_clips and not interrupted:
+                try:
+                    selected_errs = select_errors_for_precut(err_events, max(0, args.max_error_clips))
+                    _log(f"cutting {len(selected_errs)} error replay clip(s) (-{pre:.1f}s / +{post:.1f}s) ...")
+                    cut_map = ClipCache().precut_errors(
+                        out_dir, video, selected_errs, pre_s=pre, post_s=post,
+                        video_duration_s=duration, log=_log,
+                    )
+                    for e in err_events:
+                        if e["id"] in cut_map:
+                            p = cut_map[e["id"]]
+                            e["clip_relpath"] = f"error_clips/{p.name}"
+                            try:
+                                e["clip_bytes"] = p.stat().st_size
+                            except OSError:
+                                pass
+                except Exception as e:  # noqa: BLE001 - clip pre-cut must never kill the report
+                    _log(f"  error clips failed ({type(e).__name__}: {e}) - continuing without")
+            session_doc["errors"] = err_events
         if args.heatmap:
             try:
                 from .court import build_courtmap

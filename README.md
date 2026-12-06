@@ -158,6 +158,7 @@ Backend API requests use `Authorization: Bearer <account-api-key>` and
 | Start | Backend: `POST /v1/jobs/{job_id}/start` | Returns a queued job immediately |
 | Poll | Backend: `GET /v1/jobs/{job_id}` | Status, phase, progress, and an optional ETA |
 | Get results | Backend: `GET /v1/jobs/{job_id}/report` | Summary and signed HTML, JSON, and Markdown URLs |
+| Get error clips | Backend: `GET /v1/jobs/{job_id}/clips` (and `/{clip_id}`) | Filterable marked errors and short-lived signed `±3s` MP4 replay URLs |
 | Cancel | Backend: `POST /v1/jobs/{job_id}/cancel` | Requests cancellation; poll until terminal |
 | Export/delete | Backend: `GET /v1/jobs/{job_id}/export` or `DELETE /v1/jobs/{job_id}` | Export before deletion; poll `/v1/deletions/{job_id}` for erasure completion |
 
@@ -170,9 +171,11 @@ For a small integration preview, send this start body:
 Omit `options.model` to use Qwen3.8 27B. The API records the resolved model in
 `options.model` when it queues the job. Operators can change `DEFAULT_MODEL`, and
 a backend can select an operator-allowlisted model for one job; see
-[model configuration](api/README.md#default-llm). Default analysis options process
-the whole video (`max_clips: 0`) with pose disabled and up to six moments, so use
-a limited preview while integrating.
+[model configuration](api/README.md#default-llm). Default analysis options process the whole video (`max_clips: 0`) with pose
+disabled, up to six moments, and per-error `±3s` MP4 replay clips enabled
+(`error_clips: true`, `max_error_clips: 60`), so use a limited preview while
+integrating. See [error replay clips](api/MOBILE_INTEGRATION.md#error-replay-clips)
+for listing, filtering, and streaming clips in your app.
 
 Poll every 3–5 seconds in the foreground and back off in the background. Handle
 `succeeded`, `failed`, `cancelled`, and `expired` as terminal states. Fetch fresh

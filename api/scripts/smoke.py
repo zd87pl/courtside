@@ -62,6 +62,12 @@ def main():
             for name in ("report_html_url", "session_json_url", "report_markdown_url"):
                 with urllib.request.urlopen(report["report"][name], timeout=60) as resp:
                     assert resp.read(1), f"empty artifact: {name}"
+            clips_resp = request("GET", f"/v1/jobs/{jid}/clips")
+            for item in clips_resp.get("clips", []):
+                if item.get("clip_url"):
+                    with urllib.request.urlopen(item["clip_url"], timeout=60) as resp:
+                        assert resp.read(1), f"empty error clip: {item['id']}"
+                    break
             print("Analysis and artifact downloads passed.")
             return
         if job["status"] in ("failed", "cancelled", "expired"):

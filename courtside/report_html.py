@@ -61,11 +61,18 @@ def _frame_for_time(frames: list[Path], start_s: float, fps_used: float, t_s: fl
     return frames[idx]
 
 
-def _md_to_html(md: str) -> str:
+_TS_CITATION_RE = re.compile(
+    r"\bt=(\d+(?:\.\d+)?)(?:\s*[\u2013\u2014-]\s*(\d+(?:\.\d+)?))?s\b"
+)
+
+
+def _md_to_html(md: str, ts_linker=None) -> str:
     """Tiny Markdown subset -> HTML (headers, bold, hr, bullet lists, paragraphs).
 
     Consecutive plain lines join into one paragraph, and a wrapped line inside a
     list continues its <li> - source-wrapped prose must not fragment.
+    When ``ts_linker(start_s, end_s_or_none, raw_text)`` is supplied, timestamp
+    citations such as ``t=143.05s`` and ``t=2232–2238s`` are transformed via it.
     """
     out: list[str] = []
     list_tag: str | None = None  # "ul" | "ol" | None
@@ -74,7 +81,7 @@ def _md_to_html(md: str) -> str:
 
     def close_para() -> None:
         if para:
-            out.append(f"<p>{_inline(' '.join(para))}</p>")
+            out.append(f"<p>{_inline(' '.join(para), ts_linker=ts_linker)}</p>")
             para.clear()
 
     def close_list() -> None:
@@ -114,14 +121,14 @@ def _md_to_html(md: str) -> str:
         elif line.lstrip().startswith(("- ", "* ")):
             close_para()
             open_list("ul")
-            out.append(f"<li>{_inline(line.lstrip()[2:])}</li>")
+            out.append(f"<li>{_inline(line.lstrip()[2:], ts_linker=ts_linker)}</li>")
         elif m_ord:
             close_para()
             open_list("ol", start=int(m_ord.group().rstrip(". ") or 1))
-            out.append(f"<li>{_inline(stripped[m_ord.end():])}</li>")
+            out.append(f"<li>{_inline(stripped[m_ord.end():], ts_linker=ts_linker)}</li>")
         elif list_tag:
             # continuation of a wrapped list item
-            out[-1] = out[-1][:-5] + " " + _inline(stripped) + "</li>"
+            out[-1] = out[-1][:-5] + " " + _inline(stripped, ts_linker=ts_linker) + "</li>"
         else:
             para.append(stripped)
     close_para()
@@ -129,10 +136,17 @@ def _md_to_html(md: str) -> str:
     return "\n".join(out)
 
 
-def _inline(text: str) -> str:
+def _inline(text: str, ts_linker=None) -> str:
     esc = html.escape(text)
     esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
     esc = re.sub(r"`(.+?)`", r"<code>\1</code>", esc)
+    if ts_linker is not None:
+        def _repl(m: re.Match[str]) -> str:
+            t0 = float(m.group(1))
+            t1 = float(m.group(2)) if m.group(2) is not None else None
+            linked = ts_linker(t0, t1, m.group(0))
+            return linked if linked is not None else m.group(0)
+        esc = _TS_CITATION_RE.sub(_repl, esc)
     return esc
 
 

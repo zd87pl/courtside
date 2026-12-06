@@ -38,6 +38,7 @@ def test_user_scope_covers_reads_mutations_and_export(client, account):
     other = headers(account, 'other')
     for method, path in [('get', f'/v1/jobs/{jid}'), ('get', f'/v1/jobs/{jid}/export'),
                          ('get', f'/v1/jobs/{jid}/usage'), ('get', f'/v1/jobs/{jid}/report'),
+                         ('get', f'/v1/jobs/{jid}/clips'), ('get', f'/v1/jobs/{jid}/clips/c000_s00'),
                          ('get', f'/v1/uploads/{jid}/parts'), ('post', f'/v1/uploads/{jid}/refresh'),
                          ('post', f'/v1/jobs/{jid}/cancel'), ('delete', f'/v1/jobs/{jid}')]:
         assert client.request(method, path, headers=other).status_code == 404, path

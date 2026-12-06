@@ -27,6 +27,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config
+from .clips import (
+    DEFAULT_POST_S, DEFAULT_PRE_S, MAX_WINDOW_S, ClipCache, ClipError,
+    SourceMissingError, build_error_catalog, clamp_pad, clamp_range,
+    compute_window, resolve_source_video, session_crop_box, session_duration,
+)
 from .fetch import gdrive_id, is_url, video_slug, ytdlp_available
 from .webui import render_dashboard, render_run_page, render_session
 
@@ -249,8 +254,70 @@ class AppState:
     def __init__(self, roots: list[Path]):
         self.roots = roots
         self.runs = RunManager()
+        self.clips = ClipCache()
         self._cache: tuple[float, dict[str, SessionRef]] | None = None
         self._cache_lock = threading.Lock()
+        self._prewarm: dict[str, dict] = {}
+        self._prewarm_lock = threading.Lock()
+
+    def source_video_for(self, ref: SessionRef) -> Path | None:
+        return resolve_source_video(ref.dir, ref.doc, self.roots)
+
+    def prewarm_status(self, sid: str) -> dict:
+        with self._prewarm_lock:
+            st = self._prewarm.get(sid)
+            return dict(st) if st else {"running": False, "done": 0, "total": 0, "failed": 0}
+
+    def start_prewarm(
+        self,
+        ref: SessionRef,
+        errors: list[dict],
+        *,
+        pre_s: float = DEFAULT_PRE_S,
+        post_s: float = DEFAULT_POST_S,
+        use_crop: bool = False,
+    ) -> dict:
+        source = self.source_video_for(ref)
+        if source is None:
+            raise SourceMissingError("Original source recording is not available on disk.")
+        if not errors:
+            return {"running": False, "done": 0, "total": 0, "failed": 0}
+
+        with self._prewarm_lock:
+            cur = self._prewarm.get(ref.sid)
+            if cur and cur.get("running"):
+                return dict(cur)
+            st = {"running": True, "done": 0, "total": len(errors), "failed": 0}
+            self._prewarm[ref.sid] = st
+
+        crop = session_crop_box(ref.doc) if use_crop else None
+        dur = session_duration(ref.doc)
+
+        def _worker() -> None:
+            try:
+                for err in errors:
+                    win = compute_window(
+                        err["t_anchor"], pre_s=pre_s, post_s=post_s, video_duration_s=dur,
+                    )
+                    dest = self.clips.path_for_error(
+                        ref.dir, err["id"], win["pre_s"], win["post_s"], crop=crop is not None,
+                    )
+                    try:
+                        self.clips.get_or_cut(
+                            dest, source, win["start_s"], win["end_s"], crop=crop,
+                        )
+                    except Exception:  # noqa: BLE001
+                        with self._prewarm_lock:
+                            st["failed"] += 1
+                    finally:
+                        with self._prewarm_lock:
+                            st["done"] += 1
+            finally:
+                with self._prewarm_lock:
+                    st["running"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(st)
 
     def _scan(self) -> dict[str, SessionRef]:
         found = scan_sessions(self.roots)
@@ -406,13 +473,52 @@ def build_analysis_request(form: dict[str, str], roots: list[Path]) -> tuple[lis
     return _analyze_argv(form, out_dir), out_dir, vp.name
 
 
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def parse_byte_range(header: str | None, total_size: int) -> tuple[int, int] | None:
+    """Parse a single HTTP byte Range header into inclusive (start, end).
+
+    Returns None when no Range header is present. Raises ValueError for an
+    unsatisfiable or malformed single-range header so the caller can reply 416.
+    """
+    if not header:
+        return None
+    spec = header.strip()
+    if "," in spec:
+        # Multi-range requests are uncommon for <video>; fall back to full 200
+        return None
+    m = _RANGE_RE.match(spec)
+    if not m or total_size <= 0:
+        raise ValueError("invalid range")
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw and not e_raw:
+        raise ValueError("empty range")
+    if not s_raw:
+        suffix = int(e_raw)
+        if suffix <= 0:
+            raise ValueError("invalid suffix")
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+    else:
+        start = int(s_raw)
+        end = int(e_raw) if e_raw else total_size - 1
+        if start >= total_size:
+            raise ValueError("range start past EOF")
+        end = min(end, total_size - 1)
+        if end < start:
+            raise ValueError("range end before start")
+    return start, end
+
+
 def make_handler(state: AppState):
     class Handler(BaseHTTPRequestHandler):
         server_version = "courtside-ui"
 
         # ---- helpers ----
         def _send(self, body: bytes, ctype: str = "text/html; charset=utf-8",
-                  code: int = 200, extra: dict[str, str] | None = None) -> None:
+                  code: int = 200, extra: dict[str, str] | None = None,
+                  head_only: bool = False) -> None:
             self.send_response(code)
             # extra overrides the defaults (never emit a header twice)
             headers = {"Content-Type": ctype, "Content-Length": str(len(body)),
@@ -420,34 +526,97 @@ def make_handler(state: AppState):
             for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
-        def _html(self, text: str, code: int = 200) -> None:
-            self._send(text.encode(), code=code)
+        def _send_file(self, path: Path, ctype: str,
+                       extra: dict[str, str] | None = None,
+                       head_only: bool = False) -> None:
+            """Stream a file with HTTP Range (206 Partial Content) support."""
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return self._notfound()
 
-        def _json(self, obj, code: int = 200) -> None:
-            self._send(json.dumps(obj).encode(), "application/json", code)
+            range_hdr = self.headers.get("Range")
+            try:
+                byte_range = parse_byte_range(range_hdr, size)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            headers = {
+                "Content-Type": ctype,
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "max-age=3600",
+                **(extra or {}),
+            }
+            if byte_range is not None:
+                start, end = byte_range
+                length = end - start + 1
+                code = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                headers["Content-Length"] = str(length)
+            else:
+                start, length, code = 0, size, 200
+                headers["Content-Length"] = str(size)
+
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if head_only or length <= 0:
+                return
+
+            remaining = length
+            with path.open("rb") as fh:
+                if start:
+                    fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
+        def _html(self, text: str, code: int = 200, head_only: bool = False) -> None:
+            self._send(text.encode(), code=code, head_only=head_only)
+
+        def _json(self, obj, code: int = 200, head_only: bool = False) -> None:
+            self._send(json.dumps(obj).encode(), "application/json", code, head_only=head_only)
 
         def _redirect(self, loc: str) -> None:
             self._send(b"", code=303, extra={"Location": loc})
 
-        def _notfound(self) -> None:
-            self._html("<h1>404</h1>", 404)
+        def _notfound(self, head_only: bool = False) -> None:
+            self._html("<h1>404</h1>", 404, head_only=head_only)
 
         def log_message(self, fmt, *args):  # quiet access log
             pass
 
         # ---- routes ----
+        def do_HEAD(self) -> None:
+            self._dispatch_get(head_only=True)
+
         def do_GET(self) -> None:
+            self._dispatch_get(head_only=False)
+
+        def _dispatch_get(self, *, head_only: bool) -> None:
             url = urlparse(self.path)
             parts = [unquote(p) for p in url.path.split("/") if p]
+            query = parse_qs(url.query)
             try:
                 if not parts:
-                    return self._dashboard()
+                    return self._dashboard(head_only=head_only)
                 if parts[0] == "session" and len(parts) == 2:
-                    return self._session(parts[1])
+                    return self._session(parts[1], head_only=head_only)
                 if parts[0] == "frames" and len(parts) >= 3:
-                    return self._frame(parts[1], "/".join(parts[2:]))
+                    return self._frame(parts[1], "/".join(parts[2:]), head_only=head_only)
+                if parts[0] == "clips" and len(parts) == 3:
+                    return self._clip(parts[1], parts[2], query, head_only=head_only)
                 if parts[0] == "export" and len(parts) == 2:
                     return self._export(parts[1])
                 if parts[0] == "run" and len(parts) == 2:
@@ -455,13 +624,21 @@ def make_handler(state: AppState):
                 if parts[0] == "api" and len(parts) == 3 and parts[1] == "runs":
                     return self._run_status(parts[2])
                 if parts[0] == "api" and parts[1:] == ["sessions"]:
-                    return self._json([{"sid": s.sid, "title": s.title} for s in state.sessions().values()])
-                return self._notfound()
-            except BrokenPipeError:
+                    return self._json([{"sid": s.sid, "title": s.title} for s in state.sessions().values()],
+                                      head_only=head_only)
+                if parts[0] == "api" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "errors":
+                    return self._session_errors(parts[2], head_only=head_only)
+                if parts[0] == "api" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "prewarm":
+                    return self._json(state.prewarm_status(parts[2]), head_only=head_only)
+                return self._notfound(head_only=head_only)
+            except (BrokenPipeError, ConnectionResetError):
                 pass
 
         def do_POST(self) -> None:
             url = urlparse(self.path)
+            parts = [unquote(p) for p in url.path.split("/") if p]
+            if parts[:2] == ["api", "sessions"] and len(parts) == 4 and parts[3] == "prewarm":
+                return self._prewarm(parts[2])
             if url.path.startswith("/cancel/"):
                 rid = url.path[len("/cancel/"):]
                 return self._json({"cancelled": state.runs.cancel(rid)})
@@ -504,29 +681,170 @@ def make_handler(state: AppState):
             return self._redirect(f"/run/{run.rid}")
 
         # ---- views ----
-        def _dashboard(self) -> None:
-            self._html(render_dashboard(state))
+        def _dashboard(self, head_only: bool = False) -> None:
+            self._html(render_dashboard(state), head_only=head_only)
 
-        def _session(self, sid: str) -> None:
+        def _session(self, sid: str, head_only: bool = False) -> None:
             ref = state.sessions(max_age_s=0).get(sid)  # fresh: navigation target
             if not ref:
-                return self._notfound()
-            self._html(render_session(ref))
+                return self._notfound(head_only=head_only)
+            source_ok = state.source_video_for(ref) is not None
+            self._html(render_session(ref, source_available=source_ok), head_only=head_only)
 
         _MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                         ".png": "image/png", ".mp4": "video/mp4"}
 
-        def _frame(self, sid: str, rel: str) -> None:
+        def _frame(self, sid: str, rel: str, head_only: bool = False) -> None:
             ref = state.sessions().get(sid)
             if not ref:
-                return self._notfound()
+                return self._notfound(head_only=head_only)
             target = safe_child(ref.dir, rel)
             if target is None or not target.is_file():
-                return self._notfound()
+                return self._notfound(head_only=head_only)
             ctype = self._MEDIA_TYPES.get(target.suffix.lower())
             if ctype is None:
+                return self._notfound(head_only=head_only)
+            self._send_file(target, ctype, extra={"Cache-Control": "max-age=3600"}, head_only=head_only)
+
+        def _clip(self, sid: str, name: str, query: dict[str, list[str]],
+                  head_only: bool = False) -> None:
+            """Serve a short error clip (lazy cut-and-cache + HTTP 206 Range)."""
+            ref = state.sessions().get(sid)
+            if not ref or not name.endswith(".mp4"):
+                return self._notfound(head_only=head_only)
+
+            def _q(key: str, default: str | None = None) -> str | None:
+                vals = query.get(key)
+                return vals[0] if vals else default
+
+            use_crop = _q("crop") in ("1", "true", "yes")
+            crop_box = session_crop_box(ref.doc) if use_crop else None
+            dur = session_duration(ref.doc)
+            source = state.source_video_for(ref)
+            stem = name[:-4]
+
+            try:
+                if stem == "window":
+                    start_raw, end_raw, t_raw = _q("start"), _q("end"), _q("t")
+                    if start_raw is not None and end_raw is not None:
+                        start_s, end_s = clamp_range(float(start_raw), float(end_raw), dur)
+                    elif t_raw is not None:
+                        pre = clamp_pad(_q("pre"), DEFAULT_PRE_S)
+                        post = clamp_pad(_q("post"), DEFAULT_POST_S)
+                        win = compute_window(float(t_raw), pre_s=pre, post_s=post, video_duration_s=dur)
+                        start_s, end_s = win["start_s"], win["end_s"]
+                    else:
+                        return self._json({"error": "Specify ?t=<sec> or ?start=<sec>&end=<sec>."}, 400,
+                                          head_only=head_only)
+                    dest = state.clips.path_for_window(ref.dir, start_s, end_s, crop=crop_box is not None)
+                else:
+                    errors = build_error_catalog(ref.doc)
+                    err = next((e for e in errors if e["id"] == stem), None)
+                    if err is None:
+                        return self._json({"error": f"Unknown error id: {stem}"}, 404, head_only=head_only)
+                    mode = _q("mode")
+                    if mode == "rally":
+                        r0, r1 = float(err["rally_start_s"]), float(err["rally_end_s"])
+                        if r1 - r0 > MAX_WINDOW_S:
+                            half = MAX_WINDOW_S / 2.0
+                            r0 = max(r0, err["t_anchor"] - half)
+                            r1 = min(r1, r0 + MAX_WINDOW_S)
+                        start_s, end_s = clamp_range(r0, r1, dur)
+                        dest = state.clips.path_for_window(ref.dir, start_s, end_s, crop=crop_box is not None)
+                    else:
+                        pre = clamp_pad(_q("pre"), DEFAULT_PRE_S)
+                        post = clamp_pad(_q("post"), DEFAULT_POST_S)
+                        win = compute_window(err["t_anchor"], pre_s=pre, post_s=post, video_duration_s=dur)
+                        start_s, end_s = win["start_s"], win["end_s"]
+                        dest = state.clips.path_for_error(
+                            ref.dir, stem, win["pre_s"], win["post_s"], crop=crop_box is not None,
+                        )
+
+                clip_path = state.clips.get_or_cut(dest, source, start_s, end_s, crop=crop_box)
+            except ValueError:
+                return self._json({"error": "Invalid numeric parameter."}, 400, head_only=head_only)
+            except SourceMissingError:
+                return self._json(
+                    {
+                        "error": "source_video_missing",
+                        "expected": ref.doc.get("video"),
+                        "detail": f"Original recording '{ref.doc.get('video') or ''}' was not found in workspace.",
+                    },
+                    404,
+                    head_only=head_only,
+                )
+            except ClipError as e:
+                return self._json({"error": str(e)}, 500, head_only=head_only)
+
+            extra = {"Cache-Control": "max-age=86400"}
+            if _q("download") in ("1", "true"):
+                safe_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{Path(ref.title).stem}_{stem}.mp4")
+                extra["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
+            self._send_file(clip_path, "video/mp4", extra=extra, head_only=head_only)
+
+        def _session_errors(self, sid: str, head_only: bool = False) -> None:
+            ref = state.sessions(max_age_s=0).get(sid)
+            if not ref:
+                return self._notfound(head_only=head_only)
+            errors = build_error_catalog(ref.doc)
+            cached = sorted(state.clips.list_cached_names(ref.dir))
+            self._json({
+                "sid": sid,
+                "video": ref.doc.get("video"),
+                "duration_s": session_duration(ref.doc),
+                "source_available": state.source_video_for(ref) is not None,
+                "crop_available": session_crop_box(ref.doc) is not None,
+                "cached_count": len(cached),
+                "prewarm": state.prewarm_status(sid),
+                "errors": errors,
+            }, head_only=head_only)
+
+        def _prewarm(self, sid: str) -> None:
+            ref = state.sessions(max_age_s=0).get(sid)
+            if not ref:
                 return self._notfound()
-            self._send(target.read_bytes(), ctype, extra={"Cache-Control": "max-age=3600"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(max(length, 0), 1 << 16)) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object expected")
+            except (ValueError, json.JSONDecodeError):
+                return self._json({"error": "Invalid JSON body."}, 400)
+
+            pre = clamp_pad(body.get("pre"), DEFAULT_PRE_S)
+            post = clamp_pad(body.get("post"), DEFAULT_POST_S)
+            use_crop = bool(body.get("crop"))
+            all_errors = build_error_catalog(ref.doc)
+            ids = body.get("ids")
+            if isinstance(ids, list) and ids:
+                wanted = {str(x) for x in ids[:8]}
+                target_errors = [e for e in all_errors if e["id"] in wanted]
+                # Lightweight prefetch for 1-8 upcoming errors: don't block main prewarm tracker
+                source = state.source_video_for(ref)
+                if source is None:
+                    return self._json({"error": "source_video_missing"}, 404)
+                crop = session_crop_box(ref.doc) if use_crop else None
+                dur = session_duration(ref.doc)
+
+                def _prefetch() -> None:
+                    for err in target_errors:
+                        win = compute_window(err["t_anchor"], pre_s=pre, post_s=post, video_duration_s=dur)
+                        dest = state.clips.path_for_error(
+                            ref.dir, err["id"], win["pre_s"], win["post_s"], crop=crop is not None,
+                        )
+                        try:
+                            state.clips.get_or_cut(dest, source, win["start_s"], win["end_s"], crop=crop)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                threading.Thread(target=_prefetch, daemon=True).start()
+                return self._json({"queued": [e["id"] for e in target_errors]}, 202)
+
+            try:
+                status = state.start_prewarm(ref, all_errors, pre_s=pre, post_s=post, use_crop=use_crop)
+            except SourceMissingError:
+                return self._json({"error": "source_video_missing"}, 404)
+            return self._json(status, 202)
 
         def _export(self, sid: str) -> None:
             """Regenerate + serve the self-contained report.html for sharing."""

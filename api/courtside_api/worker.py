@@ -64,6 +64,7 @@ def _summary_from_session(doc: dict) -> dict:
         "clips_done": sum(c.get("status") == "ok" for c in clips),
         "rallies": facts.get("rallies"),
         "strokes": facts.get("strokes"),
+        "error_clips": len(doc.get("_error_clips") or {}),
     }
 
 
@@ -208,8 +209,27 @@ def _kill(proc: subprocess.Popen) -> None:
             continue
 
 
+def _safe_error_clip_path(out_dir: Path, rel: str) -> Path | None:
+    """Resolve an error_clips/*.mp4 path strictly under out_dir/error_clips."""
+    if not isinstance(rel, str) or not rel.startswith("error_clips/") or not rel.endswith(".mp4"):
+        return None
+    clips_root = (out_dir / "error_clips").resolve()
+    try:
+        target = (out_dir / rel).resolve()
+    except OSError:
+        return None
+    if clips_root not in target.parents or not target.is_file():
+        return None
+    try:
+        if target.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    return target
+
+
 def _publish(job: dict, out_dir: Path, lease: Lease) -> tuple[str, dict]:
-    """Upload the report artifacts; return (prefix, session document)."""
+    """Upload report artifacts and pre-cut error clips; return (prefix, session doc)."""
     prefix = storage.report_prefix(job["account_id"], job["id"]) + f"/attempt-{job['attempts']}"
     session_path = out_dir / "session.json"
     doc = json.loads(session_path.read_text()) if session_path.is_file() else {}
@@ -220,6 +240,28 @@ def _publish(job: dict, out_dir: Path, lease: Lease) -> tuple[str, dict]:
         if p.is_file():
             storage.upload(p, f"{prefix}/{name}", ctype, callback=lease.check)
             doc["_artifacts"].append(name)
+
+    uploaded_clips: dict[str, dict] = {}
+    for err in doc.get("errors") or []:
+        if not isinstance(err, dict):
+            continue
+        eid = err.get("id")
+        rel = err.get("clip_relpath")
+        if not isinstance(eid, str) or not eid or not rel:
+            continue
+        target = _safe_error_clip_path(out_dir, rel)
+        if target is None:
+            err.pop("clip_relpath", None)
+            continue
+        storage.upload(target, f"{prefix}/{rel}", "video/mp4", callback=lease.check)
+        size = target.stat().st_size
+        err["clip_bytes"] = size
+        uploaded_clips[eid] = {
+            "relpath": rel,
+            "size_bytes": size,
+            "content_type": "video/mp4",
+        }
+    doc["_error_clips"] = uploaded_clips
     return prefix, doc
 
 

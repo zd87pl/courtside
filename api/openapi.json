@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Courtside API",
-    "description": "FastAPI surface for the Courtside job API.\n\nVideo analysis runs asynchronously on a worker. Processing time depends on the\nfootage, model, and options; upload bytes go directly to object storage. The flow is:\n\n    POST /v1/uploads              -> job id + presigned URL(s)\n    PUT  <presigned url>          -> phone uploads straight to object storage\n    POST /v1/uploads/{id}/complete -> finish multipart uploads only\n    POST /v1/jobs/{id}/start      -> queued\n    GET  /v1/jobs/{id}            -> poll phase/progress, or take the webhook\n    GET  /v1/jobs/{id}/report     -> session facts + signed artifact URLs\n\nInteractive docs live at /docs.\n",
+    "description": "FastAPI surface for the Courtside job API.\n\nVideo analysis runs asynchronously on a worker. Processing time depends on the\nfootage, model, and options; upload bytes go directly to object storage. The flow is:\n\n    POST /v1/uploads              -> job id + presigned URL(s)\n    PUT  <presigned url>          -> phone uploads straight to object storage\n    POST /v1/uploads/{id}/complete -> finish multipart uploads only\n    POST /v1/jobs/{id}/start      -> queued\n    GET  /v1/jobs/{id}            -> poll phase/progress, or take the webhook\n    GET  /v1/jobs/{id}/report     -> session facts + signed artifact URLs\n    GET  /v1/jobs/{id}/clips      -> marked errors + signed MP4 replay clip URLs\n    GET  /v1/jobs/{id}/clips/{clip_id} -> 307 redirect to one signed error clip\n\nInteractive docs live at /docs.\n",
     "version": "0.2.0"
   },
   "paths": {
@@ -791,6 +791,286 @@
               "type": "string",
               "title": "Artifact"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/clips": {
+      "get": {
+        "tags": [
+          "clips"
+        ],
+        "summary": "List marked errors and their short replay clips",
+        "description": "List every marked error from a finished job alongside its short replay clip.\n\nEach item includes exact timestamps, flags/outcomes, `window.marker_offset_s`\n(the offset of the error moment inside the clip), and a short-lived signed\n`clip_url` pointing directly to an H.264/AAC MP4 in object storage (supports\nHTTP Range / 206 seeking). Never forward Courtside `Authorization` headers to\n`clip_url`. Call this endpoint again to refresh expired URLs.",
+        "operationId": "list_error_clips_v1_jobs__job_id__clips_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "min_severity",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only return errors at or above this severity.",
+              "title": "Min Severity"
+            },
+            "description": "Only return errors at or above this severity."
+          },
+          {
+            "name": "player",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "near",
+                    "far",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter errors by player side.",
+              "title": "Player"
+            },
+            "description": "Filter errors by player side."
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 80
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by flag code (raw or canonical, e.g. 'contact_point_late') or primary error code.",
+              "title": "Code"
+            },
+            "description": "Filter by flag code (raw or canonical, e.g. 'contact_point_late') or primary error code."
+          },
+          {
+            "name": "court_cell",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 24
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by error-matrix court cell (e.g. 'z5:B-R').",
+              "title": "Court Cell"
+            },
+            "description": "Filter by error-matrix court cell (e.g. 'z5:B-R')."
+          },
+          {
+            "name": "has_clip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When true, return only errors that have a stored MP4 clip.",
+              "title": "Has Clip"
+            },
+            "description": "When true, return only errors that have a stored MP4 clip."
+          },
+          {
+            "name": "include_urls",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Sign short-lived storage playback URLs inline; set false to fetch metadata only.",
+              "default": true,
+              "title": "Include Urls"
+            },
+            "description": "Sign short-lived storage playback URLs inline; set false to fetch metadata only."
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorClipList"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/clips/{clip_id}": {
+      "get": {
+        "tags": [
+          "clips"
+        ],
+        "summary": "Redirect to one signed error replay clip",
+        "description": "Stable authenticated route for a single error clip; 307s to a short-lived signed MP4 URL.\n\nDo not forward the Courtside `Authorization` header across the redirect.",
+        "operationId": "get_error_clip_v1_jobs__job_id__clips__clip_id__get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "clip_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Clip Id"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Force Content-Disposition: attachment.",
+              "default": false,
+              "title": "Download"
+            },
+            "description": "Force Content-Disposition: attachment."
           },
           {
             "name": "authorization",
@@ -1939,6 +2219,343 @@
         ],
         "title": "DeletionStatus"
       },
+      "ErrorClip": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "description": "Stable error/clip identifier within this job (e.g. 'c014_s02')."
+          },
+          "clip_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Index"
+          },
+          "stroke_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stroke Index"
+          },
+          "t_s": {
+            "type": "number",
+            "title": "T S",
+            "description": "Marked stroke timestamp in the full recording (seconds)."
+          },
+          "t_anchor": {
+            "type": "number",
+            "title": "T Anchor",
+            "description": "Contact timestamp the clip is centered on (pose-refined when available)."
+          },
+          "rally_start_s": {
+            "type": "number",
+            "title": "Rally Start S"
+          },
+          "rally_end_s": {
+            "type": "number",
+            "title": "Rally End S"
+          },
+          "player": {
+            "type": "string",
+            "title": "Player"
+          },
+          "stroke": {
+            "type": "string",
+            "title": "Stroke"
+          },
+          "outcome": {
+            "type": "string",
+            "title": "Outcome",
+            "default": "unknown"
+          },
+          "received": {
+            "type": "string",
+            "title": "Received",
+            "default": "unknown"
+          },
+          "unforced": {
+            "type": "boolean",
+            "title": "Unforced",
+            "default": false
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Severity"
+          },
+          "causes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Causes"
+          },
+          "primary_code": {
+            "type": "string",
+            "title": "Primary Code"
+          },
+          "flags": {
+            "items": {
+              "$ref": "#/components/schemas/ErrorFlag"
+            },
+            "type": "array",
+            "title": "Flags"
+          },
+          "court_cell": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Court Cell"
+          },
+          "contact_zone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contact Zone"
+          },
+          "contact_quality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contact Quality"
+          },
+          "window": {
+            "$ref": "#/components/schemas/ErrorClipWindow"
+          },
+          "has_clip": {
+            "type": "boolean",
+            "title": "Has Clip",
+            "description": "True when a pre-cut MP4 clip is stored and streamable for this error.",
+            "default": false
+          },
+          "content_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Type",
+            "examples": [
+              "video/mp4"
+            ]
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "clip_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Url",
+            "description": "Short-lived presigned storage URL for direct MP4 playback (supports HTTP Range/206). Do not forward Courtside Authorization headers to this URL."
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At",
+            "description": "UTC timestamp when clip_url expires; call GET /v1/jobs/{job_id}/clips again to refresh."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "t_s",
+          "t_anchor",
+          "rally_start_s",
+          "rally_end_s",
+          "player",
+          "stroke",
+          "severity",
+          "primary_code",
+          "window"
+        ],
+        "title": "ErrorClip",
+        "description": "One marked error from the session, with its short replay clip when available."
+      },
+      "ErrorClipList": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "video_duration_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Video Duration S"
+          },
+          "total_errors": {
+            "type": "integer",
+            "title": "Total Errors",
+            "description": "Total marked errors in this job (before query filters)."
+          },
+          "clips_available": {
+            "type": "integer",
+            "title": "Clips Available",
+            "description": "Total errors in this job that have a stored MP4 replay clip."
+          },
+          "clips": {
+            "items": {
+              "$ref": "#/components/schemas/ErrorClip"
+            },
+            "type": "array",
+            "title": "Clips",
+            "description": "Filtered list of errors and their replay clips."
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "total_errors",
+          "clips_available",
+          "clips"
+        ],
+        "title": "ErrorClipList"
+      },
+      "ErrorClipWindow": {
+        "properties": {
+          "pre_s": {
+            "type": "number",
+            "title": "Pre S",
+            "description": "Seconds requested before the marked error."
+          },
+          "post_s": {
+            "type": "number",
+            "title": "Post S",
+            "description": "Seconds requested after the marked error."
+          },
+          "start_s": {
+            "type": "number",
+            "title": "Start S",
+            "description": "Clip start timestamp in the full recording (seconds)."
+          },
+          "end_s": {
+            "type": "number",
+            "title": "End S",
+            "description": "Clip end timestamp in the full recording (seconds)."
+          },
+          "duration_s": {
+            "type": "number",
+            "title": "Duration S",
+            "description": "Clip duration in seconds."
+          },
+          "marker_offset_s": {
+            "type": "number",
+            "title": "Marker Offset S",
+            "description": "Seconds from the start of the clip to the exact marked error moment (useful for drawing a marker on a player progress bar)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "pre_s",
+          "post_s",
+          "start_s",
+          "end_s",
+          "duration_s",
+          "marker_offset_s"
+        ],
+        "title": "ErrorClipWindow"
+      },
+      "ErrorFlag": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "technique",
+              "tactical"
+            ],
+            "title": "Kind"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "canonical_code": {
+            "type": "string",
+            "title": "Canonical Code"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Severity"
+          },
+          "evidence": {
+            "type": "string",
+            "title": "Evidence",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "code",
+          "canonical_code",
+          "severity"
+        ],
+        "title": "ErrorFlag"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2182,6 +2799,36 @@
             "description": "Flagged-moment deep dives to build.",
             "default": 6
           },
+          "error_clips": {
+            "type": "boolean",
+            "title": "Error Clips",
+            "description": "Cut a short H.264/AAC MP4 replay clip around each marked error while the source recording is available on the worker (before source cleanup).",
+            "default": true
+          },
+          "clip_pre_s": {
+            "type": "number",
+            "maximum": 15.0,
+            "minimum": 0.5,
+            "title": "Clip Pre S",
+            "description": "Seconds before each marked error to include in its replay clip.",
+            "default": 3.0
+          },
+          "clip_post_s": {
+            "type": "number",
+            "maximum": 15.0,
+            "minimum": 0.5,
+            "title": "Clip Post S",
+            "description": "Seconds after each marked error to include in its replay clip.",
+            "default": 3.0
+          },
+          "max_error_clips": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Max Error Clips",
+            "description": "Maximum number of error replay clips to cut and store per job (highest severity and ball-outcome errors first when capped).",
+            "default": 60
+          },
           "fps": {
             "type": "number",
             "maximum": 30.0,
@@ -2301,6 +2948,12 @@
               }
             ],
             "title": "Court Anchor Url"
+          },
+          "error_clips_count": {
+            "type": "integer",
+            "title": "Error Clips Count",
+            "description": "Number of pre-cut error replay clips available via GET /v1/jobs/{job_id}/clips.",
+            "default": 0
           }
         },
         "type": "object",
@@ -2384,6 +3037,17 @@
               }
             ],
             "title": "Errors"
+          },
+          "error_clips": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Clips"
           }
         },
         "type": "object",

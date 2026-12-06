@@ -58,6 +58,8 @@ class Progress:
             if self.clips_total is not None:
                 self.clips_done = self.clips_total
             self._advance("reporting", 93)
+        elif "error replay clip" in s or s.startswith("error clip "):
+            self._advance("reporting", 96)
 
     def _advance(self, phase: str, pct: int) -> None:
         # Monotonic: a late stray line must never walk the bar backwards.

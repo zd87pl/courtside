@@ -9,6 +9,8 @@ footage, model, and options; upload bytes go directly to object storage. The flo
     POST /v1/jobs/{id}/start      -> queued
     GET  /v1/jobs/{id}            -> poll phase/progress, or take the webhook
     GET  /v1/jobs/{id}/report     -> session facts + signed artifact URLs
+    GET  /v1/jobs/{id}/clips      -> marked errors + signed MP4 replay clip URLs
+    GET  /v1/jobs/{id}/clips/{clip_id} -> 307 redirect to one signed error clip
 
 Interactive docs live at /docs.
 """
@@ -21,6 +23,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Response, status, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,7 +32,8 @@ from fastapi.responses import RedirectResponse
 from . import __version__, auth, db, jobs, storage
 from .config import settings
 from .models import (CompleteUploadRequest, CreateAccountRequest, CreatedKey,
-                     CreateUploadRequest, CreateUploadResponse, Job, JobList,
+                     CreateUploadRequest, CreateUploadResponse, ErrorClip,
+                     ErrorClipList, ErrorClipWindow, ErrorFlag, Job, JobList,
                      JobReport, JobSummary, LogResponse, PartUrl,
                      StartJobRequest, UsageResponse, UploadedPartsResponse,
                      DeletionStatus, JobExport, JobUsage)
@@ -85,24 +89,144 @@ def _eta_s(row: dict) -> int | None:
     return max(0, int(total - elapsed))
 
 
+_SEV_RANK = {"low": 1, "medium": 2, "high": 3}
+
+
+def _error_clips_index(doc: dict) -> dict[str, dict]:
+    """Authoritative map of clip_id -> {relpath, size_bytes, content_type} in S3."""
+    raw = doc.get("_error_clips")
+    out: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for cid, meta in raw.items():
+            if not isinstance(cid, str) or not isinstance(meta, dict):
+                continue
+            rel = meta.get("relpath")
+            if (isinstance(rel, str) and rel.startswith("error_clips/")
+                    and rel.endswith(".mp4") and ".." not in rel):
+                out[cid] = {
+                    "relpath": rel,
+                    "size_bytes": meta.get("size_bytes"),
+                    "content_type": meta.get("content_type") or "video/mp4",
+                }
+        return out
+    # Fallback for session docs that carry clip_relpath directly on errors[]
+    for err in doc.get("errors") or []:
+        if not isinstance(err, dict):
+            continue
+        cid, rel = err.get("id"), err.get("clip_relpath")
+        if (isinstance(cid, str) and isinstance(rel, str)
+                and rel.startswith("error_clips/") and rel.endswith(".mp4") and ".." not in rel):
+            out[cid] = {
+                "relpath": rel,
+                "size_bytes": err.get("clip_bytes"),
+                "content_type": "video/mp4",
+            }
+    return out
+
+
+def _session_errors(doc: dict) -> list[dict]:
+    """Return normalized error events from session_json (with legacy fallback)."""
+    raw = doc.get("errors")
+    if isinstance(raw, list):
+        return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    if doc.get("clips"):
+        try:
+            from courtside.clips import build_error_catalog
+            return build_error_catalog(doc)
+        except Exception:
+            return []
+    return []
+
+
+def _to_error_clip(
+    err: dict,
+    *,
+    prefix: str,
+    uploaded: dict | None,
+    ttl: int,
+    include_url: bool,
+    expires_at: datetime,
+) -> ErrorClip:
+    raw_win = err.get("default_window") if isinstance(err.get("default_window"), dict) else {}
+    t_anchor = float(err.get("t_anchor") if err.get("t_anchor") is not None else err.get("t_s") or 0.0)
+    start_s = float(raw_win.get("start_s", max(0.0, t_anchor - 3.0)))
+    end_s = float(raw_win.get("end_s", t_anchor + 3.0))
+    dur_s = float(raw_win.get("duration_s", max(0.1, end_s - start_s)))
+    window = ErrorClipWindow(
+        pre_s=float(raw_win.get("pre_s", 3.0)),
+        post_s=float(raw_win.get("post_s", 3.0)),
+        start_s=start_s,
+        end_s=end_s,
+        duration_s=dur_s,
+        marker_offset_s=float(raw_win.get("marker_offset_s", max(0.0, t_anchor - start_s))),
+    )
+    flags = [
+        ErrorFlag(
+            kind=f["kind"] if f.get("kind") in ("technique", "tactical") else "technique",
+            code=str(f.get("code") or ""),
+            canonical_code=str(f.get("canonical_code") or f.get("code") or ""),
+            severity=f["severity"] if f.get("severity") in _SEV_RANK else "low",
+            evidence=str(f.get("evidence") or ""),
+        )
+        for f in (err.get("flags") or [])
+        if isinstance(f, dict) and f.get("code")
+    ]
+    sev = err.get("severity") if err.get("severity") in _SEV_RANK else "low"
+    has_clip = uploaded is not None
+    clip_url = (
+        storage.presign_get(f"{prefix}/{uploaded['relpath']}", ttl)
+        if has_clip and include_url else None
+    )
+    return ErrorClip(
+        id=err["id"],
+        clip_index=err.get("clip_index") if isinstance(err.get("clip_index"), int) else None,
+        stroke_index=err.get("stroke_index") if isinstance(err.get("stroke_index"), int) else None,
+        t_s=float(err.get("t_s") or 0.0),
+        t_anchor=t_anchor,
+        rally_start_s=float(err.get("rally_start_s", start_s)),
+        rally_end_s=float(err.get("rally_end_s", end_s)),
+        player=str(err.get("player") or "unknown"),
+        stroke=str(err.get("stroke") or "unknown"),
+        outcome=str(err.get("outcome") or "unknown"),
+        received=str(err.get("received") or "unknown"),
+        unforced=bool(err.get("unforced", False)),
+        severity=sev,
+        causes=[str(c) for c in (err.get("causes") or []) if isinstance(c, str)],
+        primary_code=str(err.get("primary_code") or "error"),
+        flags=flags,
+        court_cell=str(err["court_cell"]) if err.get("court_cell") else None,
+        contact_zone=str(err["contact_zone"]) if err.get("contact_zone") else None,
+        contact_quality=str(err["contact_quality"]) if err.get("contact_quality") else None,
+        window=window,
+        has_clip=has_clip,
+        content_type=uploaded.get("content_type") if has_clip else None,
+        size_bytes=uploaded.get("size_bytes") if has_clip else None,
+        clip_url=clip_url,
+        expires_at=expires_at if clip_url else None,
+    )
+
+
 def _report_urls(row: dict) -> JobReport:
     prefix = row.get("report_prefix")
     if row["status"] != "succeeded" or not prefix:
         return JobReport()
     ttl = settings().download_url_ttl_s
-    artifacts = (row.get("session_json") or {}).get("_artifacts", [])
+    doc = row.get("session_json") or {}
+    artifacts = doc.get("_artifacts", [])
     return JobReport(
         report_html_url=storage.presign_get(f"{prefix}/report.html", ttl),
         session_json_url=storage.presign_get(f"{prefix}/session.json", ttl),
         report_markdown_url=storage.presign_get(f"{prefix}/session_report.md", ttl),
         court_anchor_url=(storage.presign_get(f"{prefix}/court_anchor.jpg", ttl)
                           if "court_anchor.jpg" in artifacts else None),
+        error_clips_count=len(_error_clips_index(doc)),
     )
 
 
 def _summary(row: dict) -> JobSummary:
     doc = row.get("session_json") or {}
     facts = doc.get("facts") or {}
+    clip_count = len(_error_clips_index(doc)) if row.get("status") == "succeeded" else None
     return JobSummary(
         video_duration_s=row.get("video_duration_s"),
         clips_total=row.get("clips_total"),
@@ -111,6 +235,7 @@ def _summary(row: dict) -> JobSummary:
         rallies=facts.get("clips_analyzed", facts.get("rallies")),
         strokes=facts.get("total_strokes", facts.get("strokes")),
         errors=(facts.get("outcomes") or {}).get("errors", facts.get("errors")),
+        error_clips=clip_count,
     )
 
 
@@ -379,6 +504,117 @@ def get_artifact(job_id: str, artifact: str,
         raise HTTPException(status.HTTP_409_CONFLICT, f"No report: this job is {row['status']}.")
     return RedirectResponse(
         storage.presign_get(f"{row['report_prefix']}/{artifact}"),
+        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    )
+
+
+@app.get("/v1/jobs/{job_id}/clips", response_model=ErrorClipList, tags=["clips"],
+         summary="List marked errors and their short replay clips")
+def list_error_clips(
+    job_id: str,
+    principal: auth.Principal = auth.AccountDep,
+    min_severity: Literal["low", "medium", "high"] | None = Query(
+        default=None, description="Only return errors at or above this severity.",
+    ),
+    player: Literal["near", "far", "unknown"] | None = Query(
+        default=None, description="Filter errors by player side.",
+    ),
+    code: str | None = Query(
+        default=None, max_length=80,
+        description="Filter by flag code (raw or canonical, e.g. 'contact_point_late') or primary error code.",
+    ),
+    court_cell: str | None = Query(
+        default=None, max_length=24,
+        description="Filter by error-matrix court cell (e.g. 'z5:B-R').",
+    ),
+    has_clip: bool | None = Query(
+        default=None, description="When true, return only errors that have a stored MP4 clip.",
+    ),
+    include_urls: bool = Query(
+        default=True,
+        description="Sign short-lived storage playback URLs inline; set false to fetch metadata only.",
+    ),
+) -> ErrorClipList:
+    """List every marked error from a finished job alongside its short replay clip.
+
+    Each item includes exact timestamps, flags/outcomes, `window.marker_offset_s`
+    (the offset of the error moment inside the clip), and a short-lived signed
+    `clip_url` pointing directly to an H.264/AAC MP4 in object storage (supports
+    HTTP Range / 206 seeking). Never forward Courtside `Authorization` headers to
+    `clip_url`. Call this endpoint again to refresh expired URLs.
+    """
+    row = _load(job_id, principal)
+    if row["status"] != "succeeded" or not row.get("report_prefix"):
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"No clips: this job is {row['status']}.")
+    doc = row.get("session_json") or {}
+    prefix = row["report_prefix"]
+    uploaded = _error_clips_index(doc)
+    raw_errors = _session_errors(doc)
+
+    ttl = settings().download_url_ttl_s
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+    min_rank = _SEV_RANK[min_severity] if min_severity else 0
+    want_code = code.strip().lower() if code else None
+    want_cell = court_cell.strip() if court_cell else None
+
+    items: list[ErrorClip] = []
+    for err in raw_errors:
+        clip_meta = uploaded.get(err["id"])
+        if has_clip is not None and (clip_meta is not None) != has_clip:
+            continue
+        sev = err.get("severity") if err.get("severity") in _SEV_RANK else "low"
+        if min_rank and _SEV_RANK[sev] < min_rank:
+            continue
+        if player is not None and err.get("player") != player:
+            continue
+        if want_cell is not None and (err.get("court_cell") or "") != want_cell:
+            continue
+        if want_code is not None:
+            codes = {str(err.get("primary_code") or "").lower()}
+            for f in err.get("flags") or []:
+                if isinstance(f, dict):
+                    codes.add(str(f.get("code") or "").lower())
+                    codes.add(str(f.get("canonical_code") or "").lower())
+            if want_code not in codes:
+                continue
+        items.append(_to_error_clip(
+            err, prefix=prefix, uploaded=clip_meta, ttl=ttl,
+            include_url=include_urls, expires_at=expires_at,
+        ))
+
+    return ErrorClipList(
+        job_id=str(row["id"]),
+        video_duration_s=row.get("video_duration_s") or doc.get("video_duration_s"),
+        total_errors=len(raw_errors),
+        clips_available=len(uploaded),
+        clips=items,
+    )
+
+
+@app.get("/v1/jobs/{job_id}/clips/{clip_id}", tags=["clips"],
+         summary="Redirect to one signed error replay clip", response_class=RedirectResponse)
+def get_error_clip(
+    job_id: str,
+    clip_id: str,
+    principal: auth.Principal = auth.AccountDep,
+    download: bool = Query(default=False, description="Force Content-Disposition: attachment."),
+) -> RedirectResponse:
+    """Stable authenticated route for a single error clip; 307s to a short-lived signed MP4 URL.
+
+    Do not forward the Courtside `Authorization` header across the redirect.
+    """
+    row = _load(job_id, principal)
+    if row["status"] != "succeeded" or not row.get("report_prefix"):
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"No clips: this job is {row['status']}.")
+    uploaded = _error_clips_index(row.get("session_json") or {})
+    meta = uploaded.get(clip_id)
+    if meta is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such error clip.")
+    filename = f"{clip_id}.mp4" if download else None
+    return RedirectResponse(
+        storage.presign_get(f"{row['report_prefix']}/{meta['relpath']}", filename=filename),
         status_code=status.HTTP_307_TEMPORARY_REDIRECT,
     )
 

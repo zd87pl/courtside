@@ -96,3 +96,41 @@ def test_missing_openrouter_key_fails_before_connecting_to_infrastructure(monkey
         pytest.fail("must reject a missing model key before bootstrapping the database")
     monkeypatch.setattr(worker.db, "bootstrap", unexpected)
     assert worker.main() == 2
+
+
+def test_publish_uploads_valid_error_clips_and_rejects_traversal(monkeypatch, tmp_path):
+    job = make_row(status="running", worker_id="w", attempts=1)
+    out = tmp_path / "out"
+    (out / "error_clips").mkdir(parents=True)
+    clip_file = out / "error_clips" / "c001_s00_pre3.0_post3.0.mp4"
+    clip_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 200)
+    (tmp_path / "outside.mp4").write_bytes(b"secret")
+
+    doc = {
+        "video": "match.mp4",
+        "facts": {},
+        "clips": [],
+        "errors": [
+            {"id": "c001_s00", "t_s": 12.0, "clip_relpath": "error_clips/c001_s00_pre3.0_post3.0.mp4"},
+            {"id": "evil", "t_s": 15.0, "clip_relpath": "error_clips/../../outside.mp4"},
+            {"id": "missing", "t_s": 18.0, "clip_relpath": "error_clips/nope.mp4"},
+        ],
+    }
+    (out / "session.json").write_text(json.dumps(doc))
+    (out / "report.html").write_text("<html>ok</html>")
+    (out / "session_report.md").write_text("# Report")
+
+    uploaded = []
+    monkeypatch.setattr(worker.storage, "upload",
+                        lambda p, key, ctype, callback=None: uploaded.append((p.name, key, ctype)) or key)
+    lease = worker.Lease(job)
+    prefix, published = worker._publish(job, out, lease)
+
+    assert any(key == f"{prefix}/error_clips/c001_s00_pre3.0_post3.0.mp4" and ctype == "video/mp4"
+               for _, key, ctype in uploaded)
+    assert not any("outside.mp4" in key for _, key, _ in uploaded)
+    assert list(published["_error_clips"].keys()) == ["c001_s00"]
+    assert published["_error_clips"]["c001_s00"]["size_bytes"] == clip_file.stat().st_size
+    assert "clip_relpath" not in published["errors"][1]
+    assert "clip_relpath" not in published["errors"][2]
+    assert worker._summary_from_session(published)["error_clips"] == 1

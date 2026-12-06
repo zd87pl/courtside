@@ -59,8 +59,10 @@ def client(monkeypatch):
 
 def test_every_v1_route_requires_a_key():
     with TestClient(app) as c:                    # no dependency override here
+        jid = uuid.uuid4()
         for method, path in [("post", "/v1/uploads"), ("get", "/v1/jobs"),
-                             ("get", f"/v1/jobs/{uuid.uuid4()}"), ("get", "/v1/usage")]:
+                             ("get", f"/v1/jobs/{jid}"), ("get", f"/v1/jobs/{jid}/clips"),
+                             ("get", f"/v1/jobs/{jid}/clips/c000_s00"), ("get", "/v1/usage")]:
             r = c.post(path, json={}) if method == "post" else c.get(path)
             assert r.status_code == 401, path
             assert r.headers.get("WWW-Authenticate") == "Bearer"
@@ -289,8 +291,172 @@ def test_healthz_is_open(client):
 def test_openapi_documents_the_whole_v1_surface(client):
     paths = client.get("/openapi.json").json()["paths"]
     for p in ("/v1/uploads", "/v1/jobs/{job_id}", "/v1/jobs/{job_id}/start",
-              "/v1/jobs/{job_id}/report", "/v1/usage"):
+              "/v1/jobs/{job_id}/report", "/v1/jobs/{job_id}/clips",
+              "/v1/jobs/{job_id}/clips/{clip_id}", "/v1/usage"):
         assert p in paths
+
+
+def _session_with_errors():
+    return {
+        "video": "match.mp4",
+        "video_duration_s": 240.0,
+        "facts": {"clips_analyzed": 2, "total_strokes": 5, "outcomes": {"errors": 1}},
+        "errors": [
+            {
+                "id": "c001_s00",
+                "clip_index": 1,
+                "stroke_index": 0,
+                "t_s": 42.5,
+                "t_anchor": 42.3,
+                "rally_start_s": 39.0,
+                "rally_end_s": 49.0,
+                "player": "near",
+                "stroke": "forehand",
+                "outcome": "in_play",
+                "received": "difficult",
+                "unforced": False,
+                "severity": "high",
+                "causes": ["flag"],
+                "primary_code": "poor_balance",
+                "flags": [{
+                    "kind": "technique",
+                    "code": "poor_balance",
+                    "canonical_code": "poor_balance",
+                    "severity": "high",
+                    "evidence": "Leaning wide at contact.",
+                }],
+                "court_cell": "z5:B-R",
+                "contact_zone": "shoulder_to_head",
+                "contact_quality": "poor",
+                "default_window": {
+                    "pre_s": 3.0, "post_s": 3.0, "start_s": 39.3, "end_s": 45.3,
+                    "duration_s": 6.0, "marker_offset_s": 3.0,
+                },
+            },
+            {
+                "id": "c002_s01",
+                "clip_index": 2,
+                "stroke_index": 1,
+                "t_s": 95.0,
+                "t_anchor": 95.0,
+                "rally_start_s": 90.0,
+                "rally_end_s": 99.0,
+                "player": "far",
+                "stroke": "backhand",
+                "outcome": "net",
+                "received": "normal",
+                "unforced": True,
+                "severity": "medium",
+                "causes": ["net", "flag"],
+                "primary_code": "late_preparation",
+                "flags": [{
+                    "kind": "technique",
+                    "code": "late_prep",
+                    "canonical_code": "late_preparation",
+                    "severity": "medium",
+                    "evidence": "Late takeback.",
+                }],
+                "court_cell": "",
+                "default_window": {
+                    "pre_s": 3.0, "post_s": 3.0, "start_s": 92.0, "end_s": 98.0,
+                    "duration_s": 6.0, "marker_offset_s": 3.0,
+                },
+            },
+        ],
+        "_error_clips": {
+            "c001_s00": {
+                "relpath": "error_clips/c001_s00_pre3.0_post3.0.mp4",
+                "size_bytes": 512000,
+                "content_type": "video/mp4",
+            },
+        },
+    }
+
+
+def test_list_error_clips_returns_signed_urls_and_supports_filters(client, monkeypatch):
+    signed = []
+    monkeypatch.setattr(storage, "presign_get",
+                        lambda key, ttl=None, filename=None: signed.append((key, filename)) or f"https://bucket/{key}")
+    row = make_row(status="succeeded", phase="done", progress=100,
+                   report_prefix="reports/a/b/attempt-1", video_duration_s=240.0,
+                   session_json=_session_with_errors())
+    monkeypatch.setattr(jobs, "get", lambda j, a=None: row)
+
+    # Job summary & report expose clip counts
+    job_body = client.get(f"/v1/jobs/{row['id']}").json()
+    assert job_body["summary"]["error_clips"] == 1
+    assert job_body["report"]["error_clips_count"] == 1
+
+    # Unfiltered list returns both errors, one with a signed clip URL
+    body = client.get(f"/v1/jobs/{row['id']}/clips").json()
+    assert body["total_errors"] == 2
+    assert body["clips_available"] == 1
+    assert len(body["clips"]) == 2
+    c0, c1 = body["clips"]
+    assert c0["id"] == "c001_s00" and c0["has_clip"] is True
+    assert c0["clip_url"] == "https://bucket/reports/a/b/attempt-1/error_clips/c001_s00_pre3.0_post3.0.mp4"
+    assert c0["size_bytes"] == 512000 and c0["expires_at"] is not None
+    assert c0["window"]["marker_offset_s"] == 3.0
+    assert c1["id"] == "c002_s01" and c1["has_clip"] is False and c1["clip_url"] is None
+
+    # Filters: min_severity, player, code (canonical), court_cell, has_clip, include_urls=false
+    assert [c["id"] for c in client.get(f"/v1/jobs/{row['id']}/clips?min_severity=high").json()["clips"]] == ["c001_s00"]
+    assert [c["id"] for c in client.get(f"/v1/jobs/{row['id']}/clips?player=far").json()["clips"]] == ["c002_s01"]
+    assert [c["id"] for c in client.get(f"/v1/jobs/{row['id']}/clips?code=late_preparation").json()["clips"]] == ["c002_s01"]
+    assert [c["id"] for c in client.get(f"/v1/jobs/{row['id']}/clips?court_cell=z5:B-R").json()["clips"]] == ["c001_s00"]
+    assert [c["id"] for c in client.get(f"/v1/jobs/{row['id']}/clips?has_clip=true").json()["clips"]] == ["c001_s00"]
+    meta_only = client.get(f"/v1/jobs/{row['id']}/clips?include_urls=false").json()
+    assert all(c["clip_url"] is None and c["expires_at"] is None for c in meta_only["clips"])
+
+
+def test_single_error_clip_route_redirects_and_rejects_unknown(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(storage, "presign_get",
+                        lambda key, ttl=None, filename=None: seen.append((key, filename)) or f"https://bucket/{key}")
+    row = make_row(status="succeeded", report_prefix="reports/a/b/attempt-1",
+                   session_json=_session_with_errors())
+    monkeypatch.setattr(jobs, "get", lambda j, a=None: row)
+
+    r = client.get(f"/v1/jobs/{row['id']}/clips/c001_s00", follow_redirects=False)
+    assert r.status_code == 307
+    assert r.headers["location"] == "https://bucket/reports/a/b/attempt-1/error_clips/c001_s00_pre3.0_post3.0.mp4"
+    assert seen[-1][1] is None
+
+    r_dl = client.get(f"/v1/jobs/{row['id']}/clips/c001_s00?download=1", follow_redirects=False)
+    assert r_dl.status_code == 307
+    assert seen[-1][1] == "c001_s00.mp4"
+
+    assert client.get(f"/v1/jobs/{row['id']}/clips/c002_s01").status_code == 404  # no stored clip
+    assert client.get(f"/v1/jobs/{row['id']}/clips/../../etc/passwd").status_code == 404
+
+
+def test_clips_endpoints_return_409_until_job_succeeds(client, monkeypatch):
+    row = make_row(status="running", report_prefix="reports/a/b")
+    monkeypatch.setattr(jobs, "get", lambda j, a=None: row)
+    assert client.get(f"/v1/jobs/{row['id']}/clips").status_code == 409
+    assert client.get(f"/v1/jobs/{row['id']}/clips/c001_s00").status_code == 409
+
+
+def test_list_error_clips_supports_legacy_sessions_without_errors_key(client, monkeypatch):
+    row = make_row(status="succeeded", report_prefix="reports/a/b/attempt-1", session_json={
+        "video": "legacy.mp4",
+        "video_duration_s": 30.0,
+        "clips": [{
+            "index": 0, "status": "ok",
+            "analysis": {
+                "start_s": 2.0, "end_s": 10.0, "confidence": "high", "rally_summary": "r",
+                "strokes": [{
+                    "t_s": 5.0, "player": "near", "stroke": "forehand",
+                    "technique_flags": [{"code": "late_preparation", "severity": "high", "evidence": "late"}],
+                    "tactical_flags": [],
+                }],
+            },
+        }],
+    })
+    monkeypatch.setattr(jobs, "get", lambda j, a=None: row)
+    body = client.get(f"/v1/jobs/{row['id']}/clips").json()
+    assert body["total_errors"] == 1 and body["clips_available"] == 0
+    assert body["clips"][0]["id"] == "c000_s00" and body["clips"][0]["has_clip"] is False
 
 
 def test_queued_start_retry_preserves_options_even_at_cap(client, monkeypatch):

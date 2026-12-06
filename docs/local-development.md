@@ -113,7 +113,13 @@ courtside-ui --root ~/tennis-videos
 
 Open [the dashboard](http://127.0.0.1:8799). It binds to loopback and runs one
 analysis at a time. You can choose a video, inspect progress/logs, cancel work,
-and open or export a session report.
+open or export a session report, and click any marked error (in the **Errors to
+review** panel, Coaching report `t=...s` citations, timeline ticks, or Error map
+cells/dots) to replay a short `±3s` clip directly from the local recording without
+scrubbing the full video. Clips are cut on demand with `ffmpeg`, cached under
+`<session>_courtside/error_clips/`, and streamed with HTTP Range (`206`) support
+for `0.25×`/`0.5×`/`1×` playback, loop, adjustable `±2s`/`±3s`/`±5s`/full-rally
+windows, and keyboard stepping (`←`/`→`).
 
 Local MLX analysis keeps frames on the computer after models are cached. Selecting
 **use a cloud model via OpenRouter** sends frames to the hosted provider and
@@ -134,6 +140,7 @@ Outputs are written under `<video>_courtside/`, or the directory supplied by `--
 | `session_report.md` | Generated Markdown report |
 | `report.html` | Self-contained report with embedded evidence |
 | `moments/` | Optional short clips, overlays, and moment assets |
+| `error_clips/` | Cached `±3s` H.264/AAC MP4 replay clips for marked errors |
 
 By default, up to six flagged moments receive short clips and focused model
 analysis. The `pose` extra adds skeleton overlays, contact-frame refinement,
@@ -170,6 +177,8 @@ and disable network access separately if your workflow requires isolation.
 | `--segment fixed --window 20` | Use fixed windows when motion segmentation is unsuitable |
 | `--segment file --segments-file segs.json` | Use a JSON list of `[start_s, end_s]` pairs |
 | `--from-ts 00:30 --to-ts 01:30` | Restrict analysis to a portion of the video |
+| `--error-clips --clip-pre 3 --clip-post 3` | Pre-cut H.264/AAC MP4 replay clips for marked errors during analysis (`--max-error-clips N` caps count) |
+| `--clips-only <session>_courtside` | Backfill `error_clips/` for an existing session with zero model calls |
 | `--kv-bits 4` | Quantize the local MLX KV cache; memory/quality tradeoff |
 | `--stream` | Print tokens during local generation |
 

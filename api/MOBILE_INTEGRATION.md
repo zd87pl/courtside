@@ -63,7 +63,7 @@ by minting a new key, updating your backend, then calling
 4. Your backend calls `POST /v1/jobs/{job_id}/start`:
 
    ```json
-   {"options":{"max_clips":3,"pose":false,"moments":0}}
+   {"options":{"max_clips":3,"pose":false,"moments":0,"error_clips":true,"clip_pre_s":3.0,"clip_post_s":3.0,"max_error_clips":60}}
    ```
 
    The example omits `options.model` intentionally: the default is
@@ -74,8 +74,11 @@ by minting a new key, updating your backend, then calling
    `ALLOWED_MODELS`; by default only `DEFAULT_MODEL` is accepted.
 
    Returns immediately with `queued`. `max_clips: 0` means the whole match;
-   pose defaults off and moments default to six. Pose/heatmaps require an explicitly
-   enabled pose image; use the limited preview before enabling additional work.
+   pose defaults off, moments default to six, and **error replay clips default on**
+   (`error_clips: true`, `±3.0s`, capped at `max_error_clips: 60` highest-impact
+   errors per job). Pose/heatmaps require an explicitly enabled pose image; use
+   the limited preview before enabling additional work. Set `"error_clips": false`
+   when you do not need per-error MP4 clips stored alongside the report.
    Every analyzed clip may incur provider charges. See `/docs` for all options.
 
 For small uploads, omit `multipart` (or set false); PUT the file to `upload_url`
@@ -115,10 +118,11 @@ facts and clip statuses rather than assuming every detected rally succeeded.
 reflect model judgments. These are not authoritative match statistics.
 
 `GET /v1/jobs/{id}/report` returns `{job_id, summary, report, session}`. `report`
-contains signed `report_html_url`, `session_json_url`, `report_markdown_url`, and
-optional `court_anchor_url` (null when unavailable). `session` is a reduced
-server copy; use `session_json_url` for the full pipeline document. API v1 has a
-stable HTTP envelope; the internal session schema may gain fields.
+contains signed `report_html_url`, `session_json_url`, `report_markdown_url`,
+optional `court_anchor_url` (null when unavailable), and `error_clips_count`
+(number of stored error replay clips). `session` is a reduced server copy; use
+`session_json_url` for the full pipeline document. API v1 has a stable HTTP
+envelope; the internal session schema may gain fields.
 
 Load the HTML signed URL directly in WKWebView/Android WebView without account
 credentials. It embeds CSS, images, and short clips and can be large. Disable
@@ -127,6 +131,116 @@ expire after one hour by default; fetch the report endpoint again for fresh URLs
 They are bearer credentials: anyone holding a URL can use it until expiry.
 The authenticated `/report/report.html` route returns a 307 to the same storage
 URL; do not forward an account Authorization header across that redirect.
+
+## Error replay clips
+
+When `options.error_clips` is enabled (the default), the worker cuts a short
+browser- and mobile-playable **H.264/AAC MP4** (`-movflags +faststart`, up to
+720p, preserving audio when present) centered on every marked error **before**
+the full source video is cleaned up (`DELETE_SOURCE_AFTER_ANALYSIS`). This lets
+your app link each error listed in a report directly to just the few seconds
+before and after that stroke, without retaining or streaming the full recording.
+
+### List and filter errors (`GET /v1/jobs/{id}/clips`)
+
+```bash
+curl --fail-with-body "https://your-api.example/v1/jobs/${JOB_ID}/clips?min_severity=medium" \
+  -H "Authorization: Bearer ${COURTSIDE_API_KEY}" \
+  -H "X-Courtside-User-Id: ${APP_USER_ID}"
+```
+
+Optional query parameters:
+
+| Parameter | Values | Purpose |
+|---|---|---|
+| `min_severity` | `low` \| `medium` \| `high` | Return errors at or above this severity |
+| `player` | `near` \| `far` \| `unknown` | Filter by player side |
+| `code` | e.g. `contact_point_late`, `net` | Match raw/canonical flag code or primary error code |
+| `court_cell` | e.g. `z5:B-R` | Return errors from one error-matrix cell |
+| `has_clip` | `true` \| `false` | Filter to entries that have a stored MP4 clip |
+| `include_urls` | `true` (default) \| `false` | Omit presigned URLs for metadata-only lists |
+
+Example response:
+
+```json
+{
+  "job_id": "2c8d3b0b-...",
+  "video_duration_s": 2416.6,
+  "total_errors": 66,
+  "clips_available": 60,
+  "clips": [
+    {
+      "id": "c014_s02",
+      "clip_index": 14,
+      "stroke_index": 2,
+      "t_s": 143.05,
+      "t_anchor": 142.55,
+      "rally_start_s": 138.0,
+      "rally_end_s": 148.5,
+      "player": "near",
+      "stroke": "forehand",
+      "outcome": "in_play",
+      "received": "difficult",
+      "unforced": false,
+      "severity": "high",
+      "causes": ["flag", "poor_contact"],
+      "primary_code": "poor_balance",
+      "flags": [
+        {
+          "kind": "technique",
+          "code": "poor_balance",
+          "canonical_code": "poor_balance",
+          "severity": "high",
+          "evidence": "Player loses balance on wide reach."
+        }
+      ],
+      "court_cell": "z5:B-R",
+      "contact_zone": "shoulder_to_head",
+      "contact_quality": "poor",
+      "window": {
+        "pre_s": 3.0,
+        "post_s": 3.0,
+        "start_s": 139.55,
+        "end_s": 145.55,
+        "duration_s": 6.0,
+        "marker_offset_s": 3.0
+      },
+      "has_clip": true,
+      "content_type": "video/mp4",
+      "size_bytes": 532480,
+      "clip_url": "https://storage.example/...",
+      "expires_at": "2026-12-06T23:30:00Z"
+    }
+  ]
+}
+```
+
+### Playback and integration notes
+
+- **Direct player streaming:** Pass `clip_url` straight to `<video>`, `AVPlayer`,
+  or `ExoPlayer`. Object storage serves MP4 clips with native HTTP `Range` (`206
+  Partial Content`) seeking. **Never forward Courtside `Authorization` or
+  `X-Courtside-User-Id` headers to `clip_url`.**
+- **Single-clip redirect (`GET /v1/jobs/{id}/clips/{clip_id}`):** Stable
+  authenticated endpoint that responds `307 Temporary Redirect` to a fresh
+  signed MP4 URL. Add `?download=1` to force `Content-Disposition: attachment`
+  for sharing clips. Do not forward account credentials across the redirect.
+- **Marking the error moment on your scrubber:** Use `window.marker_offset_s`
+  (seconds from the start of the clip to the flagged contact) to highlight the
+  exact error moment on your player timeline or offer a "Jump to error" button.
+  Near the start of a recording (`t_anchor < clip_pre_s`), `marker_offset_s` is
+  smaller than `pre_s`.
+- **URL expiry:** `clip_url` shares `DOWNLOAD_URL_TTL_S` (default 1 hour) and
+  reports `expires_at`. Re-call `GET /v1/jobs/{id}/clips` (or fetch
+  `/v1/jobs/{id}/clips/{clip_id}`) to refresh expired links.
+- **Capping & prioritization:** When a match has more marked errors than
+  `options.max_error_clips` (default `60`, max `200`), clips are cut for the
+  highest-impact errors first (ball-outcome errors and highest severity). All
+  remaining errors still appear in `clips` with `has_clip: false` and their
+  exact `t_s` timestamps.
+- **Privacy & erasure:** Error clips are stored under the job's report prefix
+  (`reports/{account_id}/{job_id}/...`) and are automatically purged along with
+  reports on `DELETE /v1/jobs/{id}` and `REPORT_RETENTION_DAYS` sweeps.
 
 `POST /v1/jobs/{id}/cancel` cancels queued/reserved jobs immediately and requests
 interruption of running work. Poll until terminal. Already-paid inference cannot

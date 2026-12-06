@@ -125,8 +125,17 @@ Mobile app → your authenticated backend → POST /v1/uploads
 Mobile app → PUT signed URLs directly to your private S3 bucket
 Your backend → POST /v1/uploads/{id}/complete  (multipart only)
 Your backend → POST /v1/jobs/{id}/start
-Your backend → GET /v1/jobs/{id} → report URLs when succeeded
+Your backend → GET /v1/jobs/{id} → report URLs + error_clips count when succeeded
+Your backend → GET /v1/jobs/{id}/clips → structured errors + signed ±3s MP4 clip URLs
+Your backend → GET /v1/jobs/{id}/clips/{clip_id} → 307 redirect to one signed MP4 clip
 ```
+
+Error replay clips are cut automatically by the worker (`options.error_clips: true`,
+`±3s` default, capped at `max_error_clips: 60`) while the source video is in local
+scratch, uploaded under the job's report prefix, and deleted together with the report
+when `DELETE /v1/jobs/{id}` or retention sweeps run. See
+[Error replay clips](MOBILE_INTEGRATION.md#error-replay-clips) for filters, response
+fields (`window.marker_offset_s`, `clip_url`, `expires_at`), and playback notes.
 
 Keep account API keys on your backend. Send `X-Courtside-User-Id` from the verified
 app session on every account-authenticated request. The API scopes jobs to that

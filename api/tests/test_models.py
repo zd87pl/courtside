@@ -81,3 +81,26 @@ def test_out_of_range_knobs_are_clamped_by_validation():
         JobOptions(max_frames=1000)
     with pytest.raises(ValidationError):
         JobOptions(fps=0)
+    with pytest.raises(ValidationError):
+        JobOptions(clip_pre_s=0.1)
+    with pytest.raises(ValidationError):
+        JobOptions(clip_post_s=30.0)
+    with pytest.raises(ValidationError):
+        JobOptions(max_error_clips=500)
+
+
+def test_error_clip_options_map_to_cli_flags():
+    a = argv()
+    assert "--error-clips" in a
+    assert a[a.index("--clip-pre") + 1] == "3.0"
+    assert a[a.index("--clip-post") + 1] == "3.0"
+    assert a[a.index("--max-error-clips") + 1] == "60"
+
+    custom = argv(error_clips=True, clip_pre_s=4.5, clip_post_s=2.0, max_error_clips=25)
+    assert custom[custom.index("--clip-pre") + 1] == "4.5"
+    assert custom[custom.index("--clip-post") + 1] == "2.0"
+    assert custom[custom.index("--max-error-clips") + 1] == "25"
+
+    disabled = argv(error_clips=False)
+    assert "--error-clips" not in disabled
+    assert "--max-error-clips" not in disabled

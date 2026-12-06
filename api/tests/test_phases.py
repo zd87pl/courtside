@@ -57,8 +57,8 @@ def test_progress_never_walks_backwards():
 
 
 def test_running_progress_is_capped_below_complete():
-    phase, pct = derive(REAL_LOG, "running")
-    assert phase == "reporting" and pct <= 98
+    phase, pct = derive(REAL_LOG + ["cutting 12 error replay clip(s) (-3.0s / +3.0s) ..."], "running")
+    assert phase == "reporting" and 93 < pct <= 98
 
 
 def test_terminal_states_report_themselves():

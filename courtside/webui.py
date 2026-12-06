@@ -16,8 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from . import config
+from .clips import (
+    DEFAULT_POST_S, DEFAULT_PRE_S, build_error_catalog, format_mmss,
+    match_error_for_time, resolve_source_video, session_crop_box, session_duration,
+)
 from .report import cost_summary_line
-from .report_html import _clip_frames, _md_to_html, collect_flag_moments
+from .report_html import _clip_frames, _frame_for_time, _md_to_html, collect_flag_moments
 
 # severity -> (color, label). Labels always accompany the color.
 SEV = {
@@ -306,11 +310,96 @@ input::placeholder{color:var(--muted)}
 #tip .h{font-weight:650}
 #tip .s{color:var(--muted)}
 
+/* error clip replay UI */
+.hit-click{cursor:pointer}
+.hit-click:hover{filter:brightness(1.08)}
+.ts-link{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;margin:0 1px;
+  border-radius:6px;border:1px solid color-mix(in srgb,var(--accent) 32%,var(--border));
+  background:var(--accent-wash);color:var(--accent);font-size:12.5px;font-weight:600;
+  font-variant-numeric:tabular-nums;cursor:pointer;vertical-align:baseline;line-height:1.4}
+.ts-link:hover{background:color-mix(in srgb,var(--accent) 18%,transparent);border-color:var(--accent)}
+.ts-link .ts-raw{font-size:11px;opacity:.7;font-weight:500}
+.play-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:7px;
+  border:1px solid color-mix(in srgb,var(--accent) 32%,var(--border));background:var(--accent-wash);
+  color:var(--accent);font-size:12px;font-weight:600;cursor:pointer}
+.play-chip:hover{background:color-mix(in srgb,var(--accent) 18%,transparent);border-color:var(--accent)}
+.rally-errs{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+
+.err-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.err-pills{display:flex;gap:5px;flex-wrap:wrap}
+.err-pill{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:560;
+  border:1px solid var(--border);background:var(--surface-2);color:var(--ink-2);cursor:pointer}
+.err-pill.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.err-bar select{width:auto;padding:6px 10px;font-size:12.5px;border-radius:8px}
+.err-list{max-height:430px;overflow-y:auto;border:1px solid var(--border-2);border-radius:11px}
+.err-row{display:grid;grid-template-columns:76px 86px 135px 1fr auto;gap:10px;align-items:center;
+  padding:9px 12px;border-bottom:1px solid var(--border-2);cursor:pointer;transition:background .1s}
+.err-row:last-child{border-bottom:0}
+.err-row:hover{background:var(--accent-wash)}
+.err-row.active{background:color-mix(in srgb,var(--accent) 14%,transparent)}
+.err-ts{display:inline-flex;align-items:center;gap:6px;font-weight:650;font-size:13px;color:var(--accent)}
+.err-playdot{width:20px;height:20px;border-radius:50%;background:var(--accent);color:var(--accent-ink);
+  display:inline-flex;align-items:center;justify-content:center;font-size:9px;flex:0 0 20px}
+.err-stroke{font-size:12.5px;color:var(--ink);font-weight:560}
+.err-stroke .sub{display:block;font-size:11px;color:var(--muted);font-weight:400}
+.err-desc{min-width:0}
+.err-codes{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:600;
+  color:var(--ink);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.err-ev{font-size:12px;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.err-tags{display:flex;gap:5px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.out-badge{display:inline-block;padding:1px 6px;border-radius:5px;font-size:10.5px;font-weight:650;
+  background:color-mix(in srgb,var(--crit) 14%,transparent);color:var(--crit);
+  border:1px solid color-mix(in srgb,var(--crit) 35%,transparent)}
+.cell-badge{display:inline-block;padding:1px 6px;border-radius:5px;font-size:10.5px;font-weight:600;
+  background:var(--surface-2);color:var(--ink-2);border:1px solid var(--border)}
+
+.clip-backdrop{position:fixed;inset:0;background:rgba(5,7,11,.72);backdrop-filter:blur(4px);
+  display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
+.clip-backdrop.open{display:flex}
+.clip-modal{width:min(940px,100%);max-height:calc(100vh - 32px);overflow-y:auto;
+  background:var(--surface);border:1px solid var(--border);border-radius:16px;
+  box-shadow:var(--shadow-lg);display:flex;flex-direction:column}
+.clip-hd{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--border-2);flex-wrap:wrap}
+.clip-hd .title{font-weight:680;font-size:15px;letter-spacing:-.01em}
+.clip-hd .meta{color:var(--muted);font-size:12.5px}
+.clip-stage{position:relative;background:#000;aspect-ratio:16/9;max-height:58vh;width:100%;
+  display:flex;align-items:center;justify-content:center;overflow:hidden}
+.clip-stage video{width:100%;height:100%;object-fit:contain;display:block;background:#000}
+.clip-stage img.poster-fb{width:100%;height:100%;object-fit:contain;display:none}
+.clip-overlay{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;
+  justify-content:center;gap:10px;background:rgba(0,0,0,.62);color:#fff;font-size:13px;padding:20px;text-align:center}
+.clip-overlay.show{display:flex}
+.clip-mbar-wrap{padding:10px 18px 4px;background:var(--surface-2);border-bottom:1px solid var(--border-2)}
+.clip-mbar-lbl{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:5px}
+.clip-mbar{position:relative;height:12px;border-radius:99px;background:var(--border);cursor:pointer;overflow:visible}
+.clip-mbar .prog{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:var(--accent);opacity:.45;pointer-events:none}
+.clip-mbar .mark{position:absolute;top:-3px;bottom:-3px;width:4px;margin-left:-2px;border-radius:2px;
+  background:var(--crit);box-shadow:0 0 0 2px var(--surface);pointer-events:none}
+.clip-ctrl{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:11px 18px;border-bottom:1px solid var(--border-2)}
+.clip-seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface-2)}
+.clip-seg button{border:0;border-right:1px solid var(--border-2);border-radius:0;padding:5px 9px;
+  font-size:12px;background:transparent;color:var(--ink-2)}
+.clip-seg button:last-child{border-right:0}
+.clip-seg button.on{background:var(--accent);color:var(--accent-ink)}
+.clip-ctrl .btn-sm{padding:5px 10px;font-size:12px;border-radius:8px}
+.clip-ctrl .btn-sm.on{background:var(--accent-wash);border-color:var(--accent);color:var(--accent)}
+.clip-body{padding:14px 18px;display:flex;flex-direction:column;gap:8px}
+.clip-flag{padding:8px 11px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border-2);font-size:12.5px}
+.clip-flag .fh{display:flex;align-items:center;gap:7px;margin-bottom:3px;flex-wrap:wrap}
+.clip-flag .fc{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:650;font-size:12.5px}
+.clip-flag .fe{color:var(--ink-2);line-height:1.45}
+.clip-foot{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--border-2);flex-wrap:wrap}
+.clip-keys{font-size:11.5px;color:var(--muted)}
+.cell-click{cursor:pointer;transition:transform .08s,box-shadow .12s}
+.cell-click:hover{transform:scale(1.04);box-shadow:0 0 0 2px var(--accent)}
+
 @media (max-width:820px){
   .app{flex-direction:column}
   .side{width:auto;height:auto;position:static;flex-direction:row;align-items:center;flex-wrap:wrap;padding:12px 14px}
   .side .foot,.brand{margin:0}.nav{flex-direction:row}.nav svg{display:none}.side .foot{display:none}
   .wrap{padding:20px 18px 70px}.pillars{grid-template-columns:1fr}form.analyze{grid-template-columns:1fr}
+  .err-row{grid-template-columns:72px 82px 1fr;gap:8px}
+  .err-stroke,.err-tags{grid-column:1/-1}
 }
 """
 
@@ -668,7 +757,7 @@ def _session_card(state, r) -> str:
 
 # ---------------- session detail ----------------
 
-def _timeline(sid: str, doc: dict, activity: dict | None) -> str:
+def _timeline(sid: str, doc: dict, activity: dict | None, errors: list[dict] | None = None) -> str:
     clips = [c for c in _dget(doc, "clips") or []
              if isinstance(c, dict) and isinstance(c.get("analysis"), dict)]
     duration = _num(_dget(doc, "video_duration_s")) or max(
@@ -680,6 +769,7 @@ def _timeline(sid: str, doc: dict, activity: dict | None) -> str:
     def x(t: float) -> float:
         return pad + inner * max(0.0, min(1.0, t / duration))
 
+    err_list = errors or []
     rank = {"low": 1, "medium": 2, "high": 3}
     s: list[str] = [f'<svg viewBox="0 0 {W} {H}" width="100%" style="min-width:640px" role="img" aria-label="session timeline">']
     step = next((c for c in (15, 30, 60, 120, 300, 600, 900, 1800, 3600)
@@ -709,16 +799,23 @@ def _timeline(sid: str, doc: dict, activity: dict | None) -> str:
                     worst = sev
             color = SEV.get(worst, ("var(--ink-2)",))[0] if worst != "none" else "var(--ink-2)"
             tx = xs[j]
+            st_t = _num(st.get("t_s")) or s0
             gap = min((abs(tx - xs[k]) for k in range(len(xs)) if k != j), default=24.0)
             half = max(2.0, min(6.0, gap / 2 - 0.5))
-            tip = f"<span class='h'>{_e(st.get('stroke', '?'))}</span> ({_e(st.get('player', '?'))}) &middot; t={_num(st.get('t_s')):.1f}s"
+            tip = f"<span class='h'>{_e(st.get('stroke', '?'))}</span> ({_e(st.get('player', '?'))}) &middot; {format_mmss(st_t, tenths=True)}"
             out = st.get("outcome")
             if out in ("net", "out_long", "out_wide"):
                 tip += f" &middot; {_e({'net': 'net', 'out_long': 'long', 'out_wide': 'wide'}[out])}"
             if flags:
                 tip += "<br>" + "<br>".join(f"{_e(f.get('code', ''))} <span class='s'>({_e(f.get('severity', ''))})</span>" for f in flags[:4])
-            s.append(f'<line x1="{tx:.1f}" y1="{pad+4}" x2="{tx:.1f}" y2="{plot_h-20}" stroke="{color}" stroke-width="2"/>')
-            s.append(f'<rect x="{tx-half:.1f}" y="{pad}" width="{2*half:.1f}" height="{plot_h-pad-16}" fill="transparent" data-tip="{_e(tip)}"/>')
+            tip += "<br><span class='s'>Click to replay clip</span>"
+            matched = match_error_for_time(err_list, st_t, tol_s=0.35)
+            click_attr = (f'class="hit-click" data-error-id="{_e(matched["id"])}"'
+                          if matched else
+                          f'class="hit-click" data-play-t="{st_t:.2f}" '
+                          f'data-play-label="{_e(st.get("stroke", "stroke"))} ({_e(st.get("player", "?"))})"')
+            s.append(f'<line x1="{tx:.1f}" y1="{pad+4}" x2="{tx:.1f}" y2="{plot_h-20}" stroke="{color}" stroke-width="2" style="pointer-events:none"/>')
+            s.append(f'<rect x="{tx-half:.1f}" y="{pad}" width="{2*half:.1f}" height="{plot_h-pad-16}" fill="transparent" {click_attr} data-tip="{_e(tip)}"/>')
     s.append("</svg>")
     legend = (
         '<div class="legend">'
@@ -726,16 +823,51 @@ def _timeline(sid: str, doc: dict, activity: dict | None) -> str:
         f'<span><span class="sw" style="background:{SEV["high"][0]}"></span>critical flag</span>'
         f'<span><span class="sw" style="background:{SEV["medium"][0]}"></span>warning flag</span>'
         f'<span><span class="sw" style="background:{SEV["low"][0]}"></span>minor / clean</span>'
-        "<span class='muted'>hover a stroke for detail &middot; click a rally to jump</span></div>"
+        "<span class='muted'>hover a stroke for detail &middot; click a stroke to replay clip &middot; click a rally to jump</span></div>"
     )
     return f'<div class="card"><h2>Session timeline</h2><p class="hint">Every stroke Courtside found, on one axis.</p><div class="timeline-wrap">{"".join(s)}</div>{legend}</div>'
 
 
-def render_session(ref) -> str:
+def _safe_json_for_html(obj: Any) -> str:
+    return (json.dumps(obj, separators=(",", ":"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def render_session(ref, *, source_available: bool | None = None) -> str:
     doc, sdir, sid = ref.doc, ref.dir, ref.sid
     facts = _dget(doc, "facts") or {}
     rs = _dget(doc, "run_stats") or {}
     split = _dget(facts, "player_split") or {}
+
+    if source_available is None:
+        source_available = resolve_source_video(sdir, doc) is not None
+    crop_available = session_crop_box(doc) is not None
+    errors = build_error_catalog(doc)
+
+    def img_url(fp: Path) -> str | None:
+        try:
+            rel = fp.relative_to(sdir)
+        except ValueError:
+            return None
+        return f"/frames/{sid}/{rel.as_posix()}"
+
+    # Attach nearest keyframe poster URL to each error for instant visual fallback
+    clip_frames_cache: dict[str, list[Path]] = {}
+    for err in errors:
+        fd = err.get("frame_dir") or ""
+        if fd:
+            if fd not in clip_frames_cache:
+                clip_frames_cache[fd] = _clip_frames(sdir, {"frame_dir": fd})
+            fp = _frame_for_time(clip_frames_cache[fd], err["rally_start_s"], err.get("fps_used") or 0.0, err["t_s"])
+            err["poster_url"] = img_url(fp) if fp else None
+        else:
+            err["poster_url"] = None
+
+    errors_by_clip: dict[int, list[dict]] = {}
+    for err in errors:
+        ci = err.get("clip_index")
+        if isinstance(ci, int):
+            errors_by_clip.setdefault(ci, []).append(err)
 
     activity = None
     ap = sdir / "activity.json"
@@ -799,7 +931,7 @@ def render_session(ref) -> str:
   <div class="tile"><b class="tnum">{_e(peak) if peak else "&mdash;"}</b><span>peak GB</span>{f'<div class="sub">{_e(fail)} clip(s) skipped</div>' if fail else ''}</div>
 </div>""")
 
-    parts.append(_timeline(sid, doc, activity))
+    parts.append(_timeline(sid, doc, activity, errors=errors))
 
     cq = _dget(_dget(doc, "contact_quality") or {}, "summary") or {}
     if cq.get("strokes_measured"):
@@ -808,11 +940,11 @@ def render_session(ref) -> str:
     sr = _dget(doc, "serve_return") or {}
     sr_counts = _dget(sr, "counts") or {}
     if isinstance(sr_counts, dict) and any(_num(v) for v in sr_counts.values()):
-        parts.append(_serve_return_panel(sr))
+        parts.append(_serve_return_panel(sr, errors=errors))
 
     em = _dget(doc, "error_matrix") or {}
     if _dget(em, "court_detected") and _dget(em, "players"):
-        parts.append(_error_matrix_panel(em))
+        parts.append(_error_matrix_panel(em, errors=errors))
 
     # manual court calibration: the guaranteed path to the zone map when
     # auto-detection fails on this footage - one time, ten seconds, no re-run
@@ -822,12 +954,10 @@ def render_session(ref) -> str:
     if not court_ok and has_measured and (sdir / "court_anchor.jpg").exists():
         parts.append(_calibration_card(sid))
 
-    def img_url(fp: Path) -> str | None:
-        try:
-            rel = fp.relative_to(sdir)
-        except ValueError:
-            return None
-        return f"/frames/{sid}/{rel.as_posix()}"
+    # unified error review panel: every marked error is clickable for instant clip replay
+    if errors:
+        parts.append(_errors_panel(sid, errors, source_available=source_available,
+                                   video_name=str(_dget(doc, "video") or "")))
 
     # experimental court map: where the errors happened
     cm_path = sdir / "courtmap.json"
@@ -843,7 +973,9 @@ def render_session(ref) -> str:
     if deep:
         parts.append('<div class="kicker">Coaching moments<span class="rule"></span></div>')
         for m in deep:
-            parts.append(_moment_card(sid, m))
+            mt = _num(m.get("t_s") or m.get("contact_t_s"))
+            matched = match_error_for_time(errors, mt, tol_s=0.5)
+            parts.append(_moment_card(sid, m, error_id=matched["id"] if matched else None))
     else:
         moments = collect_flag_moments(sdir, doc, img_fn=img_url)
         if moments:
@@ -852,15 +984,20 @@ def render_session(ref) -> str:
             for m in moments:
                 img = (f'<img loading="lazy" src="{_e(m["img"])}" alt="flagged frame">' if m["img"]
                        else '<div style="aspect-ratio:16/9;background:#000"></div>')
+                matched = match_error_for_time(errors, _num(m["t_s"]), tol_s=0.5)
+                play_attr = (f'data-error-id="{_e(matched["id"])}"'
+                             if matched else f'data-play-t="{_num(m["t_s"]):.2f}"')
                 cards.append(f"""
-<div class="mcard">{img}<div class="b">{_sev_chip(m["severity"])}
+<div class="mcard hit-click" {play_attr}>{img}<div class="b">{_sev_chip(m["severity"])}
   <span class="code">{_e(m["code"])}</span>
-  <div class="mm">{_e(m["kind"])} &middot; {_e(m["stroke"])} ({_e(m["player"])}) &middot; t={_num(m["t_s"]):.1f}s</div>
-  <div class="ev">{_e(m["evidence"])}</div></div></div>""")
+  <div class="mm">{_e(m["kind"])} &middot; {_e(m["stroke"])} ({_e(m["player"])}) &middot; {format_mmss(_num(m["t_s"]), tenths=True)}</div>
+  <div class="ev">{_e(m["evidence"])}</div>
+  <div style="margin-top:8px"><button type="button" class="play-chip" {play_attr}>&#9654; Replay clip</button></div></div></div>""")
             parts.append(f'<div class="mgrid">{"".join(cards)}</div>')
 
     def _rally_card(c: dict) -> str:
-        idx = _e(c.get("index", "?"))
+        idx_raw = c.get("index", "?")
+        idx = _e(idx_raw)
         a = c["analysis"]
         frames = _clip_frames(sdir, c)
         thumbs = frames[:: max(1, len(frames) // 3)][:3]
@@ -868,12 +1005,24 @@ def render_session(ref) -> str:
         timg = "".join(f'<img loading="lazy" src="{_e(u)}" alt="frame">' for u in urls)
         n_flags = sum(len(s.get("technique_flags") or []) + len(s.get("tactical_flags") or [])
                       for s in a.get("strokes", []) if isinstance(s, dict))
+        rally_errs = errors_by_clip.get(idx_raw, []) if isinstance(idx_raw, int) else []
+        chips_html = ""
+        if rally_errs:
+            chips = "".join(
+                f'<button type="button" class="play-chip" data-error-id="{_e(e["id"])}">'
+                f'&#9654; {format_mmss(e["t_s"])} &middot; {_e(e["stroke"])} &middot; '
+                f'{_e(e["primary_code"].replace("_", " "))}</button>'
+                for e in rally_errs[:6]
+            )
+            if len(rally_errs) > 6:
+                chips += f'<span class="crumb">+{len(rally_errs) - 6} more</span>'
+            chips_html = f'<div class="rally-errs">{chips}</div>'
         return f"""
 <div class="card" id="clip-{idx}"><div class="rally">
   <div class="fr">{timg}</div>
   <div><div class="t">Clip {idx} <span class="m">{_num(a.get("start_s")):.1f}&ndash;{_num(a.get("end_s")):.1f}s</span></div>
     <div class="m">{len(a.get("strokes", []))} strokes &middot; {n_flags} flags &middot; confidence {_e(a.get("confidence", "?"))}</div>
-    <p>{_e(a.get("rally_summary", ""))}</p></div>
+    <p>{_e(a.get("rally_summary", ""))}</p>{chips_html}</div>
 </div></div>"""
 
     def _clip_noteworthy(c: dict) -> bool:
@@ -931,8 +1080,38 @@ window.addEventListener('hashchange',openClipTarget);openClipTarget();
 
     md = sdir / "session_report.md"
     if md.exists():
+        def _link_ts(t0: float, t1: float | None, raw: str) -> str:
+            if t1 is not None and t1 > t0:
+                return (
+                    f'<button type="button" class="ts-link" '
+                    f'data-play-start="{t0:.2f}" data-play-end="{t1:.2f}" '
+                    f'title="Replay {format_mmss(t0)}–{format_mmss(t1)}">'
+                    f'&#9654; {format_mmss(t0)}&ndash;{format_mmss(t1)} '
+                    f'<span class="ts-raw">{_e(raw)}</span></button>'
+                )
+            matched = match_error_for_time(errors, t0, tol_s=0.6)
+            if matched:
+                return (
+                    f'<button type="button" class="ts-link" '
+                    f'data-error-id="{_e(matched["id"])}" '
+                    f'title="Replay error clip at {format_mmss(t0, tenths=True)}">'
+                    f'&#9654; {format_mmss(t0)} '
+                    f'<span class="ts-raw">{_e(raw)}</span></button>'
+                )
+            return (
+                f'<button type="button" class="ts-link" '
+                f'data-play-t="{t0:.2f}" data-play-label="{_e(raw)}" '
+                f'title="Replay clip at {format_mmss(t0, tenths=True)}">'
+                f'&#9654; {format_mmss(t0)} '
+                f'<span class="ts-raw">{_e(raw)}</span></button>'
+            )
+
         parts.append('<div class="kicker">Coaching report<span class="rule"></span></div>')
-        parts.append(f'<div class="card rep">{_md_to_html(md.read_text())}</div>')
+        parts.append(f'<div class="card rep">{_md_to_html(md.read_text(), ts_linker=_link_ts)}</div>')
+
+    parts.append(_clip_drawer_html(sid, doc, errors,
+                                   source_available=source_available,
+                                   crop_available=crop_available))
 
     return _page(ref.title, "".join(parts), crumb="session")
 
@@ -1064,7 +1243,8 @@ def _court_heat_svg(items: list[dict], cells_by_player: dict | None = None,
             continue
         key = (round(it["x_m"] / 0.5), round(it["y_m"] / 0.5))
         c = clusters.setdefault(key, {"x": 0.0, "y": 0.0, "n": 0, "rank": -1,
-                                      "color": "var(--warn)", "halo": False, "tips": []})
+                                      "color": "var(--warn)", "halo": False, "tips": [],
+                                      "error_ids": [], "times": []})
         c["x"] += it["x_m"]
         c["y"] += it["y_m"]
         c["n"] += 1
@@ -1073,6 +1253,10 @@ def _court_heat_svg(items: list[dict], cells_by_player: dict | None = None,
             c["rank"], c["color"] = it.get("rank", 0), it.get("color", "var(--warn)")
         if it.get("tip"):
             c["tips"].append(it["tip"])
+        if it.get("error_id") and it["error_id"] not in c["error_ids"]:
+            c["error_ids"].append(it["error_id"])
+        if isinstance(it.get("t_s"), (int, float)):
+            c["times"].append(float(it["t_s"]))
     marks = []
     for c in clusters.values():
         r = 6.0 if c["n"] == 1 else min(11.0, 7.0 + c["n"])
@@ -1098,11 +1282,18 @@ def _court_heat_svg(items: list[dict], cells_by_player: dict | None = None,
         cx, cy, r = c["cx"], c["cy"], c["r"]
         tip = "<br>".join(c["tips"][:4]) + (f"<br>&hellip; +{len(c['tips']) - 4} more"
                                             if len(c["tips"]) > 4 else "")
+        click_attr = ""
+        if c["error_ids"]:
+            tip += "<br><span class='s'>Click to replay clip</span>"
+            click_attr = f'class="hit-click" data-error-ids="{_e(",".join(c["error_ids"]))}"'
+        elif c["times"]:
+            tip += "<br><span class='s'>Click to replay clip</span>"
+            click_attr = f'class="hit-click" data-play-t="{c["times"][0]:.2f}"'
         if c["halo"]:
             s.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r + 4}" fill="none" '
-                     f'stroke="var(--crit)" stroke-width="1.4" opacity="0.8"/>')
+                     f'stroke="var(--crit)" stroke-width="1.4" opacity="0.8" style="pointer-events:none"/>')
         s.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{c["color"]}" '
-                 f'stroke="var(--surface)" stroke-width="2" data-tip="{_e(tip)}"/>')
+                 f'stroke="var(--surface)" stroke-width="2" {click_attr} data-tip="{_e(tip)}"/>')
         if c["n"] > 1:
             labels.append(f'<text x="{cx:.1f}" y="{cy + 3.5:.1f}" text-anchor="middle" '
                           f'font-size="9.5" font-weight="700" fill="#fff" '
@@ -1134,7 +1325,7 @@ def _court_svg_base(W: float, L: float, S: int, M: int) -> tuple[list[str], int,
     return s, S, M
 
 
-def _serve_return_panel(sr: dict) -> str:
+def _serve_return_panel(sr: dict, *, errors: list[dict] | None = None) -> str:
     """Serves & returns: court position heatmap + return-height zone distribution."""
     counts = _dget(sr, "counts") or {}
     positions = [p for p in (_dget(sr, "positions") or []) if isinstance(p, dict)]
@@ -1146,15 +1337,22 @@ def _serve_return_panel(sr: dict) -> str:
         items = []
         for p in positions:
             q = str(p.get("quality", "acceptable"))
-            items.append({
+            pt = _num(p.get("t_s"))
+            matched = match_error_for_time(errors, pt, tol_s=0.4) if errors is not None else None
+            item: dict[str, Any] = {
                 "x_m": p.get("x_m"), "y_m": p.get("y_m"),
                 "color": _CQ_COLORS.get(q, "var(--warn)"),
                 "rank": qrank.get(q, 2) + (3 if p.get("flagged") else 0),
                 "halo": bool(p.get("flagged")),
                 "tip": (f"{p.get('stroke', '')} ({p.get('player', '')}) &middot; "
-                        f"{str(p.get('zone', '')).replace('_', ' ')} &middot; t={_num(p.get('t_s')):.1f}s"
+                        f"{str(p.get('zone', '')).replace('_', ' ')} &middot; t={pt:.1f}s"
                         + (" &middot; flagged" if p.get("flagged") else "")),
-            })
+            }
+            if errors is not None:
+                item["t_s"] = pt
+                if matched:
+                    item["error_id"] = matched["id"]
+            items.append(item)
         court = f'<div style="flex:0 0 auto">{_court_heat_svg(items)}</div>'
 
     # zone table: worst zones first (by poor+flagged density)
@@ -1221,9 +1419,10 @@ _RUNWAY_COLS = ("C-L", "B-L", "A", "B-R", "C-R")
 _ZONE_ROWS = ((1, "net"), (2, "mid-court"), (3, "no-man's"), (4, "baseline"), (5, "back"))
 
 
-def _error_matrix_panel(em: dict) -> str:
+def _error_matrix_panel(em: dict, *, errors: list[dict] | None = None) -> str:
     """Zone (1-5) x runway (C-L..C-R) error grid - the manual error-tracking
     template coaches already know, filled in automatically. Per player."""
+    interactive = errors is not None
     players = _dget(em, "players") or {}
     grids: list[str] = []
     for player in ("near", "far"):
@@ -1242,7 +1441,8 @@ def _error_matrix_panel(em: dict) -> str:
             rows.append(f'<div style="color:var(--ink-2);align-self:center;text-align:right;'
                         f'padding-right:8px"><b class="tnum">{znum}</b> &middot; {_e(zname)}</div>')
             for runway in _RUNWAY_COLS:
-                c = cells.get(f"z{znum}:{runway}")
+                cell_key = f"z{znum}:{runway}"
+                c = cells.get(cell_key)
                 if not isinstance(c, dict) or not c.get("measured"):
                     rows.append('<div style="border:1px solid var(--border-2);border-radius:6px;'
                                 'aspect-ratio:1.5;display:flex;align-items:center;justify-content:center;'
@@ -1260,7 +1460,12 @@ def _error_matrix_panel(em: dict) -> str:
                         if int(_num(c.get(k)))]
                 tip = f"<span class='h'>zone {znum} ({zname}) &middot; runway {runway}</span>" \
                       + (f"<br>{' &middot; '.join(bits)}" if bits else "<br>no errors")
-                rows.append(f'<div data-tip="{_e(tip)}" style="border:1px solid var(--border-2);'
+                click_attr = ""
+                if interactive and errs > 0:
+                    tip += "<br><span class='s'>Click to replay cell errors</span>"
+                    click_attr = (f'class="cell-click" data-cell-player="{_e(player)}" '
+                                  f'data-cell-key="{_e(cell_key)}"')
+                rows.append(f'<div {click_attr} data-tip="{_e(tip)}" style="border:1px solid var(--border-2);'
                             f'border-radius:6px;aspect-ratio:1.5;display:flex;flex-direction:column;'
                             f'align-items:center;justify-content:center;background:{bg}">'
                             f'<b class="tnum">{errs}</b>'
@@ -1275,12 +1480,16 @@ def _error_matrix_panel(em: dict) -> str:
     for w in (_dget(em, "worst_cells") or [])[:5]:
         if not isinstance(w, dict):
             continue
-        zpart, runway = (str(w.get("cell", "")).split(":", 1) + [""])[:2]
+        cell_raw = str(w.get("cell", ""))
+        zpart, runway = (cell_raw.split(":", 1) + [""])[:2]
         znum = zpart.lstrip("z")
         zname = dict(_ZONE_ROWS).get(int(znum)) if znum.isdigit() else None
         cell_label = (f"zone {znum} ({zname}) &middot; {runway}" if zname
-                      else str(w.get("cell", "")).replace("_", " "))
-        rows_w.append(f'<div style="display:flex;gap:10px;font-size:12.5px;padding:4px 0;'
+                      else cell_raw.replace("_", " "))
+        w_click = (f'class="hit-click" data-cell-player="{_e(w.get("player", ""))}" '
+                   f'data-cell-key="{_e(cell_raw)}" title="Replay errors in this cell"'
+                   if interactive and cell_raw else "")
+        rows_w.append(f'<div {w_click} style="display:flex;gap:10px;font-size:12.5px;padding:4px 0;'
                       f'border-bottom:1px solid var(--border-2)">'
                       f'<span style="width:44px;color:var(--ink-2)">{_e(w.get("player", ""))}</span>'
                       f'<span style="flex:1">{cell_label}</span>'
@@ -1299,18 +1508,27 @@ def _error_matrix_panel(em: dict) -> str:
             out = any(c in ("net", "out_long", "out_wide") for c in causes)
             color = ("var(--crit)" if out
                      else ("var(--warn)" if "flag" in causes else "var(--accent)"))
-            items.append({
+            pt = _num(p.get("t_s"))
+            matched = match_error_for_time(errors, pt, tol_s=0.4) if interactive else None
+            item: dict[str, Any] = {
                 "x_m": p.get("x_m"), "y_m": p.get("y_m"), "color": color,
                 "rank": 3 if out else (2 if "flag" in causes else 1), "halo": False,
                 "tip": (f"{p.get('stroke', '')} ({p.get('player', '')}) &middot; "
-                        f"t={_num(p.get('t_s')):.1f}s &middot; "
+                        f"t={pt:.1f}s &middot; "
                         f"{', '.join(c.replace('_', ' ') for c in causes)}"),
-            })
+            }
+            if interactive:
+                item["t_s"] = pt
+                if matched:
+                    item["error_id"] = matched["id"]
+            items.append(item)
         legend = ('<div class="legend" style="margin-top:6px">'
                   '<span><span class="sw" style="background:var(--crit)"></span>ball out (AI-called)</span>'
                   '<span><span class="sw" style="background:var(--warn)"></span>flagged form</span>'
                   '<span><span class="sw" style="background:var(--accent)"></span>poor contact</span>'
-                  '<span class="muted">shaded cells = error density</span></div>')
+                  '<span class="muted">shaded cells = error density'
+                  + (' &middot; click a cell or dot to replay' if interactive else '')
+                  + '</span></div>')
         dots = (f'<div style="flex:0 0 auto">'
                 f'{_court_heat_svg(items, cells_by_player=players)}{legend}</div>')
 
@@ -1445,7 +1663,7 @@ _ANGLE_LABELS = {
 }
 
 
-def _moment_card(sid: str, m: dict) -> str:
+def _moment_card(sid: str, m: dict, *, error_id: str | None = None) -> str:
     """One deep-dive coaching moment: media strip + biomechanics + VLM card."""
     assets = _dget(m, "assets") or {}
     poster = (f'/frames/{_e(sid)}/{_e(_dget(assets, "overlay"))}'
@@ -1463,7 +1681,7 @@ def _moment_card(sid: str, m: dict) -> str:
         if kind == "video":
             pa = poster_attr if key != "slowmo" else ""
             media.append(f'<div><span class="medialbl">{label}</span>'
-                         f'<video src="{url}"{pa} autoplay loop muted playsinline></video></div>')
+                         f'<video src="{url}"{pa} controls autoplay loop muted playsinline></video></div>')
         else:
             media.append(f'<div><span class="medialbl">{label}</span>'
                          f'<img loading="lazy" src="{url}" alt="{label}"></div>')
@@ -1490,10 +1708,13 @@ def _moment_card(sid: str, m: dict) -> str:
                   if chips else "")
 
     t = _num(m.get("contact_t_s") or m.get("t_s"))
+    play_attr = (f'data-error-id="{_e(error_id)}"' if error_id else f'data-play-t="{t:.2f}"')
     hd = (f'<div class="hd">{_sev_chip(str(m.get("severity", "low")))}'
           f'<span class="code">{_e(m.get("code", ""))}</span>'
           f'<span class="mm">{_e(m.get("kind", ""))} &middot; {_e(m.get("stroke", ""))} '
-          f'({_e(m.get("player", ""))}) &middot; t={t:.1f}s</span></div>')
+          f'({_e(m.get("player", ""))}) &middot; {format_mmss(t, tenths=True)}</span>'
+          f'<span style="flex:1"></span>'
+          f'<button type="button" class="play-chip" {play_attr}>&#9654; Replay clip (&plusmn;3s)</button></div>')
 
     card = _dget(m, "card") or {}
     body = ""
@@ -1513,6 +1734,779 @@ def _moment_card(sid: str, m: dict) -> str:
         body = f'<p style="margin:0;color:var(--ink-2);font-size:13px">{_e(m.get("evidence", ""))}</p>'
 
     return f'<div class="dcard">{media_html}<div class="body">{hd}{angle_html}{body}</div></div>'
+
+
+# ---------------- clickable error review panel & replay drawer ----------------
+
+_OUTCOME_LABELS = {"net": "net", "out_long": "out long", "out_wide": "out wide"}
+
+
+def _errors_panel(sid: str, errors: list[dict], *, source_available: bool, video_name: str = "") -> str:
+    """Filterable list of every marked error, each clickable to replay its clip."""
+    n_all = len(errors)
+    n_crit_warn = sum(1 for e in errors if e.get("severity") in ("high", "medium"))
+    n_ball = sum(1 for e in errors if e.get("outcome") in _OUTCOME_LABELS)
+    n_poor = sum(1 for e in errors if e.get("contact_quality") == "poor")
+
+    code_counts: dict[str, int] = {}
+    players: set[str] = set()
+    for e in errors:
+        players.add(str(e.get("player") or "unknown"))
+        seen_codes: set[str] = set()
+        for f in e.get("flags") or []:
+            c = f.get("canonical_code") or f.get("code")
+            if c and c not in seen_codes:
+                code_counts[c] = code_counts.get(c, 0) + 1
+                seen_codes.add(c)
+        if not seen_codes and e.get("primary_code"):
+            c = e["primary_code"]
+            code_counts[c] = code_counts.get(c, 0) + 1
+
+    code_opts = "".join(
+        f'<option value="{_e(c)}">{_e(c.replace("_", " "))} ({n})</option>'
+        for c, n in sorted(code_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    player_opts = "".join(
+        f'<option value="{_e(p)}">{_e(p)} player</option>'
+        for p in ("near", "far", "unknown") if p in players
+    )
+
+    rows: list[str] = []
+    for e in errors:
+        codes = [f["code"] for f in (e.get("flags") or [])]
+        canon = sorted({f.get("canonical_code") or f["code"] for f in (e.get("flags") or [])})
+        if not codes:
+            codes = [e.get("primary_code") or "error"]
+            canon = [codes[0]]
+        codes_str = ", ".join(codes[:3]) + (f" +{len(codes) - 3}" if len(codes) > 3 else "")
+        ev = (e.get("flags") or [{}])[0].get("evidence") or ""
+        if not ev and e.get("contact_quality") == "poor":
+            ev = f"Contact height: {str(e.get('contact_zone') or '').replace('_', ' ')} (poor)"
+
+        tags: list[str] = []
+        if e.get("outcome") in _OUTCOME_LABELS:
+            tags.append(f'<span class="out-badge">{_OUTCOME_LABELS[e["outcome"]]}</span>')
+        if e.get("court_cell"):
+            tags.append(f'<span class="cell-badge tnum">{_e(e["court_cell"])}</span>')
+        if e.get("moment_index") is not None:
+            tags.append('<span class="tag">Biomechanics</span>')
+
+        rows.append(
+            f'<div class="err-row" data-error-id="{_e(e["id"])}" '
+            f'data-sev="{_e(e["severity"])}" '
+            f'data-ball="{1 if e.get("outcome") in _OUTCOME_LABELS else 0}" '
+            f'data-poor="{1 if e.get("contact_quality") == "poor" else 0}" '
+            f'data-player="{_e(e["player"])}" '
+            f'data-codes="{_e("|" + "|".join(canon) + "|")}" '
+            f'data-t="{e["t_s"]:.2f}">'
+            f'<div class="err-ts tnum"><span class="err-playdot">&#9654;</span>{format_mmss(e["t_s"])}</div>'
+            f'<div>{_sev_chip(str(e["severity"]))}</div>'
+            f'<div class="err-stroke">{_e(e["stroke"])}<span class="sub">{_e(e["player"])} &middot; t={e["t_s"]:.1f}s</span></div>'
+            f'<div class="err-desc"><div class="err-codes">{_e(codes_str)}</div>'
+            f'<div class="err-ev">{_e(ev)}</div></div>'
+            f'<div class="err-tags">{"".join(tags)}</div>'
+            f'</div>'
+        )
+
+    src_note = ""
+    if not source_available:
+        src_note = (
+            f'<div class="banner err" style="margin:0 0 12px">{_ICONS["bolt"]}'
+            f'<span>Original recording <b>{_e(video_name)}</b> was not found in the workspace. '
+            f'Already-cached clips still play; place the video alongside this session folder '
+            f'(or pass <code>--root</code>) to cut clips on click.</span></div>'
+        )
+    prewarm_btn = (
+        '<button type="button" class="btn" id="cs-prewarm-btn" onclick="csPrewarmAll()">'
+        'Pre-cut all clips</button><span class="crumb tnum" id="cs-prewarm-msg"></span>'
+        if source_available else ""
+    )
+
+    pills = [f'<button type="button" class="err-pill on" data-err-filter="all">All ({n_all})</button>']
+    if n_crit_warn:
+        pills.append(f'<button type="button" class="err-pill" data-err-filter="med">Critical &amp; warning ({n_crit_warn})</button>')
+    if n_ball:
+        pills.append(f'<button type="button" class="err-pill" data-err-filter="ball">Ball errors ({n_ball})</button>')
+    if n_poor:
+        pills.append(f'<button type="button" class="err-pill" data-err-filter="poor">Poor contact ({n_poor})</button>')
+
+    return f"""
+<div class="card" id="errors-review">
+  <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div>
+      <h2>Errors to review <span class="crumb tnum" id="cs-err-count">({n_all})</span></h2>
+      <p class="hint">Click any error to replay just the few seconds before and after it &mdash; no need to scrub the full recording.</p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">{prewarm_btn}</div>
+  </div>
+  {src_note}
+  <div class="err-bar">
+    <div class="err-pills" id="cs-err-pills">{"".join(pills)}</div>
+    <select id="cs-err-code" aria-label="Filter by error type">
+      <option value="">All error types</option>{code_opts}
+    </select>
+    <select id="cs-err-player" aria-label="Filter by player">
+      <option value="">All players</option>{player_opts}
+    </select>
+    <select id="cs-err-sort" aria-label="Sort errors">
+      <option value="time">Chronological</option>
+      <option value="sev">Severity first</option>
+    </select>
+  </div>
+  <div class="err-list" id="cs-err-list">{"".join(rows)}</div>
+</div>"""
+
+
+_CLIP_DRAWER_JS = r"""
+(function(){
+  var dataEl = document.getElementById('cs-errors-data');
+  if (!dataEl) return;
+  var CFG = JSON.parse(dataEl.textContent || '{}');
+  var ERRORS = CFG.errors || [];
+  var BY_ID = {};
+  ERRORS.forEach(function(e){ BY_ID[e.id] = e; });
+  var SEV_RANK = {high: 3, medium: 2, low: 1};
+  var SEV_META = {
+    high: ['#e5484d', 'critical'],
+    medium: ['#f5a623', 'warning'],
+    low: ['#8a8f98', 'minor']
+  };
+  var OUT_LBL = {net: 'net', out_long: 'out long', out_wide: 'out wide'};
+
+  var backdrop = document.getElementById('cs-clip-backdrop');
+  var vid = document.getElementById('cs-clip-video');
+  var posterFb = document.getElementById('cs-clip-poster');
+  var overlay = document.getElementById('cs-clip-overlay');
+  var ovSpin = document.getElementById('cs-clip-spin');
+  var ovMsg = document.getElementById('cs-clip-msg');
+  var hdBadge = document.getElementById('cs-clip-badge');
+  var hdTitle = document.getElementById('cs-clip-title');
+  var hdMeta = document.getElementById('cs-clip-meta');
+  var hdPos = document.getElementById('cs-clip-pos');
+  var mbar = document.getElementById('cs-clip-mbar');
+  var mprog = document.getElementById('cs-clip-mprog');
+  var mmark = document.getElementById('cs-clip-mmark');
+  var mlStart = document.getElementById('cs-clip-lstart');
+  var mlMid = document.getElementById('cs-clip-lmid');
+  var mlEnd = document.getElementById('cs-clip-lend');
+  var modeWrap = document.getElementById('cs-clip-modes');
+  var cropBtn = document.getElementById('cs-clip-crop');
+  var loopBtn = document.getElementById('cs-clip-loop');
+  var dlLink = document.getElementById('cs-clip-dl');
+  var bodyEl = document.getElementById('cs-clip-body');
+  var prevBtn = document.getElementById('cs-clip-prev');
+  var nextBtn = document.getElementById('cs-clip-next');
+
+  var state = {
+    open: false,
+    playlist: [],
+    index: -1,
+    adhoc: null,
+    pre: CFG.default_pre || 3,
+    post: CFG.default_post || 3,
+    winMode: '3',
+    speed: 1,
+    loop: true,
+    crop: false,
+    assetMode: 'clip',
+    markerOffset: 3,
+    clipDur: 6,
+    reqSeq: 0
+  };
+
+  function fmtMMSS(sec, tenths) {
+    sec = Math.max(0, Number(sec) || 0);
+    var m = Math.floor(sec / 60);
+    var r = sec - m * 60;
+    if (tenths) return m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+    var s = Math.floor(r);
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  function esc(s) {
+    var d = document.createElement('div');
+    d.textContent = s == null ? '' : String(s);
+    return d.innerHTML;
+  }
+
+  // ---- filterable Errors to Review list ----
+  var listEl = document.getElementById('cs-err-list');
+  var countEl = document.getElementById('cs-err-count');
+  var filterType = 'all';
+  var filterCode = '';
+  var filterPlayer = '';
+  var sortMode = 'time';
+
+  function visibleErrorIds() {
+    if (!listEl) return ERRORS.map(function(e){ return e.id; });
+    var ids = [];
+    listEl.querySelectorAll('.err-row').forEach(function(r){
+      if (r.style.display !== 'none') ids.push(r.dataset.errorId);
+    });
+    return ids;
+  }
+
+  function applyFilters() {
+    if (!listEl) return;
+    var rows = Array.prototype.slice.call(listEl.querySelectorAll('.err-row'));
+    var shown = 0;
+    rows.forEach(function(r){
+      var ok = true;
+      if (filterType === 'med' && r.dataset.sev !== 'high' && r.dataset.sev !== 'medium') ok = false;
+      if (filterType === 'ball' && r.dataset.ball !== '1') ok = false;
+      if (filterType === 'poor' && r.dataset.poor !== '1') ok = false;
+      if (filterCode && (r.dataset.codes || '').indexOf('|' + filterCode + '|') === -1) ok = false;
+      if (filterPlayer && r.dataset.player !== filterPlayer) ok = false;
+      r.style.display = ok ? '' : 'none';
+      if (ok) shown++;
+    });
+    rows.sort(function(a, b){
+      if (sortMode === 'sev') {
+        var ds = (SEV_RANK[b.dataset.sev] || 0) - (SEV_RANK[a.dataset.sev] || 0);
+        if (ds !== 0) return ds;
+      }
+      return parseFloat(a.dataset.t) - parseFloat(b.dataset.t);
+    });
+    rows.forEach(function(r){ listEl.appendChild(r); });
+    if (countEl) countEl.textContent = '(' + shown + (shown !== ERRORS.length ? ' of ' + ERRORS.length : '') + ')';
+  }
+
+  var pillsEl = document.getElementById('cs-err-pills');
+  if (pillsEl) {
+    pillsEl.addEventListener('click', function(ev){
+      var b = ev.target.closest('[data-err-filter]');
+      if (!b) return;
+      filterType = b.dataset.errFilter;
+      pillsEl.querySelectorAll('.err-pill').forEach(function(x){ x.classList.toggle('on', x === b); });
+      applyFilters();
+    });
+  }
+  var codeSel = document.getElementById('cs-err-code');
+  if (codeSel) codeSel.addEventListener('change', function(){ filterCode = this.value; applyFilters(); });
+  var plSel = document.getElementById('cs-err-player');
+  if (plSel) plSel.addEventListener('change', function(){ filterPlayer = this.value; applyFilters(); });
+  var sortSel = document.getElementById('cs-err-sort');
+  if (sortSel) sortSel.addEventListener('change', function(){ sortMode = this.value; applyFilters(); });
+
+  // ---- clip URL + window calculation ----
+  function currentError() {
+    if (state.adhoc) return null;
+    if (state.index < 0 || state.index >= state.playlist.length) return null;
+    return BY_ID[state.playlist[state.index]] || null;
+  }
+
+  function computeClipParams() {
+    var dur = CFG.duration_s || 0;
+    if (state.adhoc) {
+      var a = state.adhoc;
+      if (a.start != null && a.end != null) {
+        var pad = state.winMode === 'rally' ? 2 : Number(state.winMode) || 2;
+        var s = Math.max(0, a.start - Math.min(pad, 3));
+        var e = a.end + Math.min(pad, 3);
+        if (dur > 0) e = Math.min(dur, e);
+        if (e - s > 30) e = s + 30;
+        var url = '/clips/' + encodeURIComponent(CFG.sid) + '/window.mp4?start=' + s.toFixed(2) + '&end=' + e.toFixed(2) + (state.crop ? '&crop=1' : '');
+        return {url: url, start: s, end: e, marker: Math.max(0, a.start - s), label: fmtMMSS(a.start) + '–' + fmtMMSS(a.end)};
+      }
+      var padT = state.winMode === 'rally' ? 5 : (Number(state.winMode) || 3);
+      var sT = Math.max(0, a.t - padT);
+      var eT = dur > 0 ? Math.min(dur, a.t + padT) : a.t + padT;
+      var urlT = '/clips/' + encodeURIComponent(CFG.sid) + '/window.mp4?t=' + a.t.toFixed(2) + '&pre=' + padT + '&post=' + padT + (state.crop ? '&crop=1' : '');
+      return {url: urlT, start: sT, end: eT, marker: Math.max(0, a.t - sT), label: fmtMMSS(a.t, true)};
+    }
+    var err = currentError();
+    if (!err) return null;
+    var assets = err.moment_assets || {};
+    if (state.assetMode !== 'clip' && assets[state.assetMode]) {
+      return {
+        url: '/frames/' + encodeURIComponent(CFG.sid) + '/' + assets[state.assetMode],
+        start: Math.max(0, err.t_anchor - 1.5),
+        end: err.t_anchor + 1.5,
+        marker: 1.5,
+        isAsset: true,
+        label: fmtMMSS(err.t_anchor, true)
+      };
+    }
+    var base = '/clips/' + encodeURIComponent(CFG.sid) + '/' + encodeURIComponent(err.id) + '.mp4';
+    if (state.winMode === 'rally') {
+      var r0 = err.rally_start_s, r1 = err.rally_end_s;
+      if (r1 - r0 > 30) { r0 = Math.max(r0, err.t_anchor - 15); r1 = Math.min(r1, r0 + 30); }
+      return {
+        url: base + '?mode=rally' + (state.crop ? '&crop=1' : ''),
+        start: r0, end: r1,
+        marker: Math.max(0, err.t_anchor - r0),
+        label: fmtMMSS(err.t_anchor, true)
+      };
+    }
+    var p = Number(state.winMode) || 3;
+    var s0 = Math.max(0, err.t_anchor - p);
+    var e0 = dur > 0 ? Math.min(dur, err.t_anchor + p) : err.t_anchor + p;
+    return {
+      url: base + '?pre=' + p + '&post=' + p + (state.crop ? '&crop=1' : ''),
+      start: s0, end: e0,
+      marker: Math.max(0, err.t_anchor - s0),
+      label: fmtMMSS(err.t_anchor, true)
+    };
+  }
+
+  function showOverlay(msg, spinning) {
+    ovMsg.textContent = msg;
+    ovSpin.style.display = spinning ? 'block' : 'none';
+    overlay.classList.add('show');
+  }
+  function hideOverlay() {
+    overlay.classList.remove('show');
+  }
+
+  function prefetchNext() {
+    if (state.adhoc || !CFG.source_available || state.assetMode !== 'clip' || state.winMode === 'rally') return;
+    var nxt = state.playlist[state.index + 1];
+    if (!nxt) return;
+    var p = Number(state.winMode) || 3;
+    fetch('/api/sessions/' + encodeURIComponent(CFG.sid) + '/prewarm', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ids: [nxt], pre: p, post: p, crop: state.crop})
+    }).catch(function(){});
+  }
+
+  function renderModal() {
+    var err = currentError();
+    var params = computeClipParams();
+    if (!params) return;
+
+    // Highlight active row in list
+    if (listEl) {
+      listEl.querySelectorAll('.err-row.active').forEach(function(r){ r.classList.remove('active'); });
+      if (err) {
+        var row = listEl.querySelector('.err-row[data-error-id="' + err.id + '"]');
+        if (row) row.classList.add('active');
+      }
+    }
+
+    // Header
+    if (err) {
+      var sm = SEV_META[err.severity] || SEV_META.low;
+      hdBadge.innerHTML = '<span class="chip' + (err.severity === 'low' ? ' minor' : '') + '"' +
+        (err.severity === 'low' ? '' : ' style="background:' + sm[0] + '"') + '>' + sm[1] + '</span>' +
+        (OUT_LBL[err.outcome] ? ' <span class="out-badge">' + OUT_LBL[err.outcome] + '</span>' : '');
+      hdTitle.textContent = (err.primary_code || 'error').replace(/_/g, ' ');
+      var parts = [err.stroke + ' (' + err.player + ')', fmtMMSS(err.t_s, true) + ' (t=' + err.t_s.toFixed(1) + 's)'];
+      if (err.court_cell) parts.push('cell ' + err.court_cell);
+      hdMeta.textContent = parts.join(' \u00b7 ');
+      hdPos.textContent = state.playlist.length > 1 ? ((state.index + 1) + ' / ' + state.playlist.length) : '';
+    } else {
+      hdBadge.innerHTML = '<span class="tag">Clip</span>';
+      hdTitle.textContent = state.adhoc.label || 'Report moment';
+      hdMeta.textContent = params.label;
+      hdPos.textContent = '';
+    }
+
+    // Mode tabs (context clip vs moment biomechanics/ghost/slowmo)
+    modeWrap.innerHTML = '';
+    if (err && err.moment_assets) {
+      var defs = [
+        ['clip', 'Context clip'],
+        ['overlay_video', 'Biomechanics'],
+        ['ghost_video', 'vs your best'],
+        ['slowmo', 'Slow motion']
+      ];
+      var avail = defs.filter(function(d){ return d[0] === 'clip' || err.moment_assets[d[0]]; });
+      if (avail.length > 1) {
+        modeWrap.style.display = 'inline-flex';
+        avail.forEach(function(d){
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = d[1];
+          if (state.assetMode === d[0]) b.className = 'on';
+          b.addEventListener('click', function(){ state.assetMode = d[0]; renderModal(); });
+          modeWrap.appendChild(b);
+        });
+      } else {
+        modeWrap.style.display = 'none';
+      }
+    } else {
+      modeWrap.style.display = 'none';
+    }
+
+    // Window & speed & toggle states
+    document.querySelectorAll('[data-clip-win]').forEach(function(b){
+      b.classList.toggle('on', b.dataset.clipWin === state.winMode);
+      b.disabled = state.assetMode !== 'clip' || (b.dataset.clipWin === 'rally' && !err);
+    });
+    document.querySelectorAll('[data-clip-spd]').forEach(function(b){
+      b.classList.toggle('on', Number(b.dataset.clipSpd) === state.speed);
+    });
+    loopBtn.classList.toggle('on', state.loop);
+    if (cropBtn) {
+      cropBtn.style.display = CFG.crop_available ? '' : 'none';
+      cropBtn.classList.toggle('on', state.crop);
+      cropBtn.disabled = state.assetMode !== 'clip';
+    }
+
+    // Marker bar labels
+    var clipDur = Math.max(0.5, params.end - params.start);
+    state.clipDur = clipDur;
+    state.markerOffset = params.marker;
+    mlStart.textContent = fmtMMSS(params.start, true);
+    mlMid.textContent = params.isAsset ? 'Moment asset' : ('Error @ ' + params.label);
+    mlEnd.textContent = fmtMMSS(params.end, true);
+    var mPct = Math.max(0, Math.min(100, (params.marker / clipDur) * 100));
+    mmark.style.left = mPct.toFixed(1) + '%';
+    mmark.style.display = params.isAsset ? 'none' : 'block';
+    mprog.style.width = '0%';
+
+    // Download link
+    if (params.isAsset) {
+      dlLink.href = params.url;
+      dlLink.setAttribute('download', '');
+    } else {
+      dlLink.href = params.url + (params.url.indexOf('?') >= 0 ? '&' : '?') + 'download=1';
+      dlLink.removeAttribute('download');
+    }
+
+    // Details body
+    bodyEl.innerHTML = '';
+    if (err) {
+      (err.flags || []).forEach(function(f){
+        var fm = SEV_META[f.severity] || SEV_META.low;
+        var box = document.createElement('div');
+        box.className = 'clip-flag';
+        box.innerHTML = '<div class="fh"><span class="chip' + (f.severity === 'low' ? ' minor' : '') + '"' +
+          (f.severity === 'low' ? '' : ' style="background:' + fm[0] + '"') + '>' + fm[1] + '</span>' +
+          '<span class="fc">' + esc(f.code) + '</span><span class="crumb">' + esc(f.kind) + '</span></div>' +
+          '<div class="fe">' + esc(f.evidence) + '</div>';
+        bodyEl.appendChild(box);
+      });
+      if (err.contact_quality === 'poor') {
+        var cb = document.createElement('div');
+        cb.className = 'clip-flag';
+        cb.innerHTML = '<div class="fh"><span class="fc">poor contact height</span></div>' +
+          '<div class="fe">Ball contact measured in the ' + esc((err.contact_zone || '').replace(/_/g, ' ')) + ' zone.</div>';
+        bodyEl.appendChild(cb);
+      }
+      if (!bodyEl.children.length && OUT_LBL[err.outcome]) {
+        var ob = document.createElement('div');
+        ob.className = 'clip-flag';
+        ob.innerHTML = '<div class="fh"><span class="out-badge">' + OUT_LBL[err.outcome] + '</span></div>' +
+          '<div class="fe">Ball outcome called ' + esc(OUT_LBL[err.outcome]) +
+          (err.received && err.received !== 'unknown' ? ' on a ' + esc(err.received) + ' incoming ball.' : '.') + '</div>';
+        bodyEl.appendChild(ob);
+      }
+    }
+
+    prevBtn.disabled = state.adhoc || state.index <= 0;
+    nextBtn.disabled = state.adhoc || state.index < 0 || state.index >= state.playlist.length - 1;
+
+    // Load video
+    var seq = ++state.reqSeq;
+    posterFb.style.display = 'none';
+    vid.style.display = 'block';
+    if (err && err.poster_url) {
+      vid.poster = err.poster_url;
+      posterFb.src = err.poster_url;
+    } else {
+      vid.removeAttribute('poster');
+      posterFb.removeAttribute('src');
+    }
+    showOverlay(params.isAsset ? 'Loading clip\u2026' : 'Cutting ' + clipDur.toFixed(0) + 's clip\u2026', true);
+    vid.pause();
+    vid.loop = state.loop;
+    vid.src = params.url;
+    vid.load();
+
+    vid.onloadedmetadata = function(){
+      if (seq !== state.reqSeq) return;
+      vid.playbackRate = state.speed;
+      vid.loop = state.loop;
+      if (vid.duration && isFinite(vid.duration) && !params.isAsset) {
+        var pct = Math.max(0, Math.min(100, (state.markerOffset / vid.duration) * 100));
+        mmark.style.left = pct.toFixed(1) + '%';
+      }
+    };
+    vid.oncanplay = function(){
+      if (seq !== state.reqSeq) return;
+      vid.oncanplay = null;
+      hideOverlay();
+      vid.playbackRate = state.speed;
+      vid.play().catch(function(){});
+      prefetchNext();
+    };
+    vid.onerror = function(){
+      if (seq !== state.reqSeq) return;
+      fetch(params.url).then(function(r){ return r.json().catch(function(){ return null; }); }).then(function(d){
+        if (seq !== state.reqSeq) return;
+        if (posterFb.getAttribute('src')) {
+          vid.style.display = 'none';
+          posterFb.style.display = 'block';
+        }
+        var msg = (d && (d.detail || d.error)) || 'Could not load clip. Check that the original video and ffmpeg are available.';
+        showOverlay(msg, false);
+      }).catch(function(){
+        if (seq !== state.reqSeq) return;
+        showOverlay('Could not reach local courtside-ui server.', false);
+      });
+    };
+  }
+
+  vid.addEventListener('timeupdate', function(){
+    if (!vid.duration || !isFinite(vid.duration)) return;
+    mprog.style.width = Math.max(0, Math.min(100, (vid.currentTime / vid.duration) * 100)).toFixed(1) + '%';
+  });
+
+  mbar.addEventListener('click', function(ev){
+    if (!vid.duration || !isFinite(vid.duration)) return;
+    var r = mbar.getBoundingClientRect();
+    var frac = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+    vid.currentTime = frac * vid.duration;
+  });
+
+  function openModal() {
+    state.open = true;
+    backdrop.classList.add('open');
+    document.body.style.overflow = 'hidden';
+    renderModal();
+  }
+
+  function closeModal() {
+    state.open = false;
+    state.reqSeq++;
+    backdrop.classList.remove('open');
+    document.body.style.overflow = '';
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+  }
+
+  function openErrorId(id, customList) {
+    if (!BY_ID[id]) return;
+    var pl = customList && customList.length ? customList : visibleErrorIds();
+    if (pl.indexOf(id) === -1) pl = ERRORS.map(function(e){ return e.id; });
+    state.adhoc = null;
+    state.playlist = pl;
+    state.index = pl.indexOf(id);
+    state.assetMode = 'clip';
+    openModal();
+  }
+
+  function openAdhoc(spec) {
+    state.adhoc = spec;
+    state.playlist = [];
+    state.index = -1;
+    state.assetMode = 'clip';
+    if (state.winMode === 'rally') state.winMode = '3';
+    openModal();
+  }
+
+  // ---- controls ----
+  document.getElementById('cs-clip-close').addEventListener('click', closeModal);
+  backdrop.addEventListener('click', function(ev){ if (ev.target === backdrop) closeModal(); });
+  prevBtn.addEventListener('click', function(){
+    if (!state.adhoc && state.index > 0) { state.index--; state.assetMode = 'clip'; renderModal(); }
+  });
+  nextBtn.addEventListener('click', function(){
+    if (!state.adhoc && state.index >= 0 && state.index < state.playlist.length - 1) {
+      state.index++; state.assetMode = 'clip'; renderModal();
+    }
+  });
+  document.querySelectorAll('[data-clip-spd]').forEach(function(b){
+    b.addEventListener('click', function(){
+      state.speed = Number(b.dataset.clipSpd) || 1;
+      vid.playbackRate = state.speed;
+      document.querySelectorAll('[data-clip-spd]').forEach(function(x){ x.classList.toggle('on', x === b); });
+    });
+  });
+  document.querySelectorAll('[data-clip-win]').forEach(function(b){
+    b.addEventListener('click', function(){
+      state.winMode = b.dataset.clipWin;
+      renderModal();
+    });
+  });
+  loopBtn.addEventListener('click', function(){
+    state.loop = !state.loop;
+    vid.loop = state.loop;
+    loopBtn.classList.toggle('on', state.loop);
+  });
+  document.getElementById('cs-clip-jump').addEventListener('click', function(){
+    if (!vid.duration || !isFinite(vid.duration)) return;
+    vid.currentTime = Math.max(0, Math.min(vid.duration - 0.1, state.markerOffset - 0.5));
+    vid.play().catch(function(){});
+  });
+  if (cropBtn) {
+    cropBtn.addEventListener('click', function(){
+      state.crop = !state.crop;
+      renderModal();
+    });
+  }
+
+  // ---- keyboard shortcuts while drawer is open ----
+  document.addEventListener('keydown', function(ev){
+    if (!state.open) return;
+    if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA')) return;
+    if (ev.key === 'Escape') { ev.preventDefault(); closeModal(); }
+    else if (ev.key === 'ArrowLeft') { ev.preventDefault(); prevBtn.click(); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); nextBtn.click(); }
+    else if (ev.key === ' ') { ev.preventDefault(); if (vid.paused) vid.play().catch(function(){}); else vid.pause(); }
+    else if (ev.key === 'l' || ev.key === 'L') { ev.preventDefault(); loopBtn.click(); }
+    else if (ev.key === ',' && vid.paused) { ev.preventDefault(); vid.currentTime = Math.max(0, vid.currentTime - 1/30); }
+    else if (ev.key === '.' && vid.paused && vid.duration) { ev.preventDefault(); vid.currentTime = Math.min(vid.duration, vid.currentTime + 1/30); }
+  });
+
+  // ---- delegated click handling across the entire report ----
+  document.addEventListener('click', function(ev){
+    var cellEl = ev.target.closest('[data-cell-key]');
+    if (cellEl) {
+      var ck = cellEl.dataset.cellKey;
+      var cp = cellEl.dataset.cellPlayer;
+      var matched = ERRORS.filter(function(e){
+        return e.court_cell === ck && (!cp || e.player === cp);
+      }).map(function(e){ return e.id; });
+      if (matched.length) { ev.preventDefault(); openErrorId(matched[0], matched); }
+      return;
+    }
+    var idsEl = ev.target.closest('[data-error-ids]');
+    if (idsEl) {
+      var ids = (idsEl.dataset.errorIds || '').split(',').filter(function(x){ return BY_ID[x]; });
+      if (ids.length) { ev.preventDefault(); openErrorId(ids[0], ids); }
+      return;
+    }
+    var errEl = ev.target.closest('[data-error-id]');
+    if (errEl) {
+      ev.preventDefault();
+      openErrorId(errEl.dataset.errorId);
+      return;
+    }
+    var rangeEl = ev.target.closest('[data-play-start]');
+    if (rangeEl) {
+      ev.preventDefault();
+      openAdhoc({
+        start: parseFloat(rangeEl.dataset.playStart),
+        end: parseFloat(rangeEl.dataset.playEnd),
+        label: 'Cited rally window'
+      });
+      return;
+    }
+    var tEl = ev.target.closest('[data-play-t]');
+    if (tEl) {
+      ev.preventDefault();
+      openAdhoc({
+        t: parseFloat(tEl.dataset.playT),
+        label: tEl.dataset.playLabel || 'Cited timestamp'
+      });
+    }
+  });
+
+  // ---- optional batch pre-cut button ----
+  window.csPrewarmAll = function(){
+    var btn = document.getElementById('cs-prewarm-btn');
+    var msg = document.getElementById('cs-prewarm-msg');
+    if (!btn) return;
+    btn.disabled = true;
+    msg.textContent = 'Starting\u2026';
+    var p = Number(state.winMode) || 3;
+    fetch('/api/sessions/' + encodeURIComponent(CFG.sid) + '/prewarm', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({pre: p, post: p, crop: false})
+    }).then(function(r){ return r.json(); }).then(function(d){
+      if (d.error) { msg.textContent = d.error; btn.disabled = false; return; }
+      function pollWarm(){
+        fetch('/api/sessions/' + encodeURIComponent(CFG.sid) + '/prewarm')
+          .then(function(r){ return r.json(); })
+          .then(function(st){
+            if (st.running) {
+              msg.textContent = 'Cutting ' + st.done + ' / ' + st.total + '\u2026';
+              setTimeout(pollWarm, 800);
+            } else {
+              msg.textContent = st.total ? ('Ready: ' + (st.done - st.failed) + '/' + st.total + ' clips cached') : 'Done';
+              btn.disabled = false;
+            }
+          }).catch(function(){ btn.disabled = false; });
+      }
+      pollWarm();
+    }).catch(function(){ msg.textContent = 'Request failed'; btn.disabled = false; });
+  };
+})();
+"""
+
+
+def _clip_drawer_html(
+    sid: str,
+    doc: dict,
+    errors: list[dict],
+    *,
+    source_available: bool,
+    crop_available: bool,
+) -> str:
+    payload = {
+        "sid": sid,
+        "duration_s": session_duration(doc),
+        "source_available": source_available,
+        "crop_available": crop_available,
+        "default_pre": DEFAULT_PRE_S,
+        "default_post": DEFAULT_POST_S,
+        "errors": errors,
+    }
+    return f"""
+<div class="clip-backdrop" id="cs-clip-backdrop" role="dialog" aria-modal="true" aria-label="Error clip player">
+  <div class="clip-modal">
+    <div class="clip-hd">
+      <span id="cs-clip-badge"></span>
+      <span class="title" id="cs-clip-title">Error clip</span>
+      <span class="meta tnum" id="cs-clip-meta"></span>
+      <span style="flex:1"></span>
+      <span class="crumb tnum" id="cs-clip-pos"></span>
+      <button type="button" class="iconbtn" id="cs-clip-close" title="Close (Esc)" aria-label="Close">&times;</button>
+    </div>
+    <div class="clip-stage">
+      <video id="cs-clip-video" controls playsinline></video>
+      <img class="poster-fb" id="cs-clip-poster" alt="Error frame preview">
+      <div class="clip-overlay" id="cs-clip-overlay">
+        <span class="spin" id="cs-clip-spin"></span>
+        <div id="cs-clip-msg">Loading clip&hellip;</div>
+      </div>
+    </div>
+    <div class="clip-mbar-wrap">
+      <div class="clip-mbar-lbl tnum">
+        <span id="cs-clip-lstart">0:00</span>
+        <span id="cs-clip-lmid" style="color:var(--ink-2);font-weight:600">Error moment</span>
+        <span id="cs-clip-lend">0:06</span>
+      </div>
+      <div class="clip-mbar" id="cs-clip-mbar" title="Click to seek; red tick marks the flagged stroke">
+        <div class="prog" id="cs-clip-mprog"></div>
+        <div class="mark" id="cs-clip-mmark"></div>
+      </div>
+    </div>
+    <div class="clip-ctrl">
+      <div class="clip-seg" id="cs-clip-modes" style="display:none"></div>
+      <div class="clip-seg" role="group" aria-label="Playback speed">
+        <button type="button" data-clip-spd="0.25">0.25&times;</button>
+        <button type="button" data-clip-spd="0.5">0.5&times;</button>
+        <button type="button" class="on" data-clip-spd="1">1&times;</button>
+      </div>
+      <div class="clip-seg" role="group" aria-label="Clip window">
+        <button type="button" data-clip-win="2">&plusmn;2s</button>
+        <button type="button" class="on" data-clip-win="3">&plusmn;3s</button>
+        <button type="button" data-clip-win="5">&plusmn;5s</button>
+        <button type="button" data-clip-win="rally">Full rally</button>
+      </div>
+      <button type="button" class="btn-sm on" id="cs-clip-loop" title="Toggle loop (L)">Loop</button>
+      <button type="button" class="btn-sm" id="cs-clip-jump" title="Seek just before the error moment">Jump to error</button>
+      <button type="button" class="btn-sm" id="cs-clip-crop" style="display:none" title="Toggle zoomed court crop">Zoomed</button>
+      <span style="flex:1"></span>
+      <a class="btn btn-sm" id="cs-clip-dl" href="#">{_ICONS["download"]} Clip</a>
+    </div>
+    <div class="clip-body" id="cs-clip-body"></div>
+    <div class="clip-foot">
+      <button type="button" class="btn" id="cs-clip-prev">&larr; Prev error</button>
+      <button type="button" class="btn" id="cs-clip-next">Next error &rarr;</button>
+      <span style="flex:1"></span>
+      <span class="clip-keys">&larr;/&rarr; step &middot; Space play &middot; ,/. frame &middot; L loop &middot; Esc close</span>
+    </div>
+  </div>
+</div>
+<script type="application/json" id="cs-errors-data">{_safe_json_for_html(payload)}</script>
+<script>{_CLIP_DRAWER_JS}</script>"""
 
 
 # ---------------- run / progress page ----------------

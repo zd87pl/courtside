@@ -48,6 +48,24 @@ class JobOptions(BaseModel):
     pose: bool = Field(default=False, description="Run pose overlays; requires an operator-enabled pose image.")
     heatmap: bool = Field(default=False, description="Render the court heatmap graphic.")
     moments: int = Field(default=6, ge=0, le=40, description="Flagged-moment deep dives to build.")
+    error_clips: bool = Field(
+        default=True,
+        description="Cut a short H.264/AAC MP4 replay clip around each marked error while the "
+                    "source recording is available on the worker (before source cleanup).",
+    )
+    clip_pre_s: float = Field(
+        default=3.0, ge=0.5, le=15.0,
+        description="Seconds before each marked error to include in its replay clip.",
+    )
+    clip_post_s: float = Field(
+        default=3.0, ge=0.5, le=15.0,
+        description="Seconds after each marked error to include in its replay clip.",
+    )
+    max_error_clips: int = Field(
+        default=60, ge=1, le=200,
+        description="Maximum number of error replay clips to cut and store per job "
+                    "(highest severity and ball-outcome errors first when capped).",
+    )
     fps: float = Field(default=4.0, gt=0, le=30)
     max_frames: int = Field(default=32, ge=4, le=128)
     max_side: int | None = Field(default=None, ge=224, le=2048)
@@ -98,6 +116,13 @@ class JobOptions(BaseModel):
             argv += ["--no-pose"]
         if self.heatmap:
             argv += ["--heatmap"]
+        if self.error_clips:
+            argv += [
+                "--error-clips",
+                "--clip-pre", str(self.clip_pre_s),
+                "--clip-post", str(self.clip_post_s),
+                "--max-error-clips", str(self.max_error_clips),
+            ]
         if self.from_ts:
             argv += ["--from-ts", self.from_ts]
         if self.to_ts:
@@ -201,6 +226,78 @@ class JobReport(BaseModel):
     session_json_url: str | None = None
     report_markdown_url: str | None = None
     court_anchor_url: str | None = None
+    error_clips_count: int = Field(
+        default=0,
+        description="Number of pre-cut error replay clips available via GET /v1/jobs/{job_id}/clips.",
+    )
+
+
+class ErrorFlag(BaseModel):
+    kind: Literal["technique", "tactical"]
+    code: str
+    canonical_code: str
+    severity: Literal["low", "medium", "high"]
+    evidence: str = ""
+
+
+class ErrorClipWindow(BaseModel):
+    pre_s: float = Field(description="Seconds requested before the marked error.")
+    post_s: float = Field(description="Seconds requested after the marked error.")
+    start_s: float = Field(description="Clip start timestamp in the full recording (seconds).")
+    end_s: float = Field(description="Clip end timestamp in the full recording (seconds).")
+    duration_s: float = Field(description="Clip duration in seconds.")
+    marker_offset_s: float = Field(
+        description="Seconds from the start of the clip to the exact marked error moment "
+                    "(useful for drawing a marker on a player progress bar).",
+    )
+
+
+class ErrorClip(BaseModel):
+    """One marked error from the session, with its short replay clip when available."""
+
+    id: str = Field(description="Stable error/clip identifier within this job (e.g. 'c014_s02').")
+    clip_index: int | None = None
+    stroke_index: int | None = None
+    t_s: float = Field(description="Marked stroke timestamp in the full recording (seconds).")
+    t_anchor: float = Field(description="Contact timestamp the clip is centered on (pose-refined when available).")
+    rally_start_s: float
+    rally_end_s: float
+    player: str
+    stroke: str
+    outcome: str = "unknown"
+    received: str = "unknown"
+    unforced: bool = False
+    severity: Literal["low", "medium", "high"]
+    causes: list[str] = Field(default_factory=list)
+    primary_code: str
+    flags: list[ErrorFlag] = Field(default_factory=list)
+    court_cell: str | None = None
+    contact_zone: str | None = None
+    contact_quality: str | None = None
+    window: ErrorClipWindow
+    has_clip: bool = Field(
+        default=False,
+        description="True when a pre-cut MP4 clip is stored and streamable for this error.",
+    )
+    content_type: str | None = Field(default=None, examples=["video/mp4"])
+    size_bytes: int | None = None
+    clip_url: str | None = Field(
+        default=None,
+        description="Short-lived presigned storage URL for direct MP4 playback (supports HTTP Range/206). "
+                    "Do not forward Courtside Authorization headers to this URL.",
+    )
+    expires_at: datetime | None = Field(
+        default=None,
+        description="UTC timestamp when clip_url expires; call GET /v1/jobs/{job_id}/clips again to refresh.",
+    )
+
+
+class ErrorClipList(BaseModel):
+    job_id: str
+    video_duration_s: float | None = None
+    total_errors: int = Field(description="Total marked errors in this job (before query filters).")
+    clips_available: int = Field(description="Total errors in this job that have a stored MP4 replay clip.")
+    clips: list[ErrorClip] = Field(description="Filtered list of errors and their replay clips.")
 
 
 class JobSummary(BaseModel):
@@ -213,6 +310,7 @@ class JobSummary(BaseModel):
     rallies: int | None = None
     strokes: int | None = None
     errors: int | None = None
+    error_clips: int | None = None
 
 
 class Job(BaseModel):
