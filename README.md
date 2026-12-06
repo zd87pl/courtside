@@ -1,8 +1,9 @@
 # Courtside
 
-Courtside turns tennis videos into structured stroke/error analysis and reports
-for coaches. Deploy its asynchronous API on your infrastructure, then connect
-your mobile or web app through your existing backend.
+Courtside turns tennis videos into structured stroke/error analysis, coaching
+reports, and short per-error replay clips for coaches and players. Deploy its
+asynchronous API on your infrastructure, then connect your mobile or web app
+through your existing backend — or review sessions locally with `courtside-ui`.
 
 The handover includes **the API and worker as the primary integration service**
 and **the `cloud/` browser prototype** for the receiving team to deploy, evaluate,
@@ -12,7 +13,7 @@ its [setup and acceptance checklist](cloud/README.md) are part of this handover.
 **The default model is Qwen3.8 27B through OpenRouter** (`qwen/qwen3.8-27b`).
 The API and worker need no GPU or local LLM. You supply your own OpenRouter key,
 Postgres database, and private S3-compatible bucket; the local quick start provides
-Postgres and MinIO in Docker.
+Postgres and a MinIO-compatible S3 store (Silo, `pgsty/silo`) in Docker.
 
 ## Choose your starting point
 
@@ -20,9 +21,10 @@ Postgres and MinIO in Docker.
 |---|---|
 | Try the API on your computer | [Local API quick start](#local-api-quick-start) |
 | Connect an existing app/backend | [Integration overview](#integrate-with-your-app), then the [full API contract](api/MOBILE_INTEGRATION.md) |
+| Serve short replay clips for each marked error | [Error replay clips](#error-replay-clips) and [API clip contract](api/MOBILE_INTEGRATION.md#error-replay-clips) |
 | Deploy with your own keys and infrastructure | [Deployment guide](api/DEPLOYMENT.md): Fly.io or your own containers |
 | Change or test the Python code | [Developer workflow](#developer-workflow) |
-| Run analysis directly on a Mac or through a model endpoint | [Local pipeline and UI guide](docs/local-development.md) |
+| Run analysis or click-to-replay locally on a Mac | [Local pipeline and UI guide](docs/local-development.md) |
 | Set up the included Next.js browser prototype | [Browser setup and handover checklist](cloud/README.md) |
 | Transfer the repository to another team | [Handoff checklist](HANDOFF.md) |
 
@@ -47,7 +49,7 @@ flowchart LR
   Worker[Courtside worker] -->|Claim jobs and update progress| DB
   Storage -->|Source video| Worker
   Worker -->|Sampled frames and prompts| Model[OpenRouter: Qwen3.8 27B]
-  Worker -->|JSON, Markdown and HTML reports| Storage
+  Worker -->|Reports and per-error MP4 clips| Storage
 ```
 
 Your backend owns user login, notifications, and any billing. Keep account keys
@@ -57,9 +59,12 @@ is delegated identity, not proof of login; never copy it from an untrusted phone
 request. Return only the authorized job information and short-lived storage URLs.
 
 The phone uploads the full video directly to your bucket. The worker sends sampled
-JPEG frames and prompts to OpenRouter and its inference provider. Reports can
-embed identifiable frames and short clips. Configure retention for both sources
-and results as described in [deployment operations](api/DEPLOYMENT.md#storage-and-retention).
+JPEG frames and prompts to OpenRouter and its inference provider. Before source
+cleanup removes the full recording (`DELETE_SOURCE_AFTER_ANALYSIS`), the worker
+cuts short browser/mobile-playable H.264/AAC MP4 replay clips (`±3s` by default)
+for marked errors and uploads them under the job's report prefix alongside the
+JSON, Markdown, and HTML reports. Configure retention for both sources and
+results as described in [deployment operations](api/DEPLOYMENT.md#storage-and-retention).
 
 ## Local API quick start
 
@@ -128,7 +133,8 @@ python3 api/scripts/smoke.py test.mp4 --analyze
 ```
 
 The second command should finish with `Analysis and artifact downloads passed.`
-It disables pose/moment generation for this initial check. For another deployment,
+It disables pose/moment generation for this initial check and verifies HTML,
+JSON, Markdown, and error-clip listing/downloads. For another deployment,
 add `--base-url https://your-api.example` and use an account key from that deployment.
 
 ### 4. Stop or troubleshoot
@@ -156,8 +162,8 @@ Backend API requests use `Authorization: Bearer <account-api-key>` and
 | Upload | App: `PUT` raw bytes to the signed URL(s) | For multipart, save each part's `ETag` |
 | Complete | Backend: `POST /v1/uploads/{job_id}/complete` | Required for multipart only; does not start analysis |
 | Start | Backend: `POST /v1/jobs/{job_id}/start` | Returns a queued job immediately |
-| Poll | Backend: `GET /v1/jobs/{job_id}` | Status, phase, progress, and an optional ETA |
-| Get results | Backend: `GET /v1/jobs/{job_id}/report` | Summary and signed HTML, JSON, and Markdown URLs |
+| Poll | Backend: `GET /v1/jobs/{job_id}` | Status, phase, progress, `summary.error_clips`, and an optional ETA |
+| Get results | Backend: `GET /v1/jobs/{job_id}/report` | Summary, `report.error_clips_count`, and signed HTML, JSON, and Markdown URLs |
 | Get error clips | Backend: `GET /v1/jobs/{job_id}/clips` (and `/{clip_id}`) | Filterable marked errors and short-lived signed `±3s` MP4 replay URLs |
 | Cancel | Backend: `POST /v1/jobs/{job_id}/cancel` | Requests cancellation; poll until terminal |
 | Export/delete | Backend: `GET /v1/jobs/{job_id}/export` or `DELETE /v1/jobs/{job_id}` | Export before deletion; poll `/v1/deletions/{job_id}` for erasure completion |
@@ -171,23 +177,52 @@ For a small integration preview, send this start body:
 Omit `options.model` to use Qwen3.8 27B. The API records the resolved model in
 `options.model` when it queues the job. Operators can change `DEFAULT_MODEL`, and
 a backend can select an operator-allowlisted model for one job; see
-[model configuration](api/README.md#default-llm). Default analysis options process the whole video (`max_clips: 0`) with pose
-disabled, up to six moments, and per-error `±3s` MP4 replay clips enabled
-(`error_clips: true`, `max_error_clips: 60`), so use a limited preview while
-integrating. See [error replay clips](api/MOBILE_INTEGRATION.md#error-replay-clips)
-for listing, filtering, and streaming clips in your app.
+[model configuration](api/README.md#default-llm). Default analysis options process
+the whole video (`max_clips: 0`) with pose disabled, up to six deep-dive moments,
+and per-error `±3s` MP4 replay clips enabled (`error_clips: true`,
+`max_error_clips: 60`), so use a limited preview while integrating.
+
+### Error replay clips
+
+Every marked error in a session (technique/tactical flags, AI-called
+`net`/`out_long`/`out_wide` outcomes, and poor contact quality) is normalized into
+one deduplicated error entry per stroke so coaches and players can replay just the
+few seconds before and after the mistake without scrubbing the full recording:
+
+- **In the API (`api/`):** Set `options.error_clips` (`true` by default),
+  `clip_pre_s` (`3.0`), `clip_post_s` (`3.0`), and `max_error_clips` (`60`,
+  highest-impact errors first when capped) on `POST /v1/jobs/{job_id}/start`.
+  After completion, call `GET /v1/jobs/{job_id}/clips` (filterable by
+  `min_severity`, `player`, `code`, `court_cell`, `has_clip`, and `include_urls`)
+  to receive structured error metadata, `window.marker_offset_s` (offset of the
+  exact error moment inside the clip for scrubber markers), and short-lived
+  presigned MP4 URLs with native HTTP Range (`206`) seeking — or redirect
+  directly to a single clip via `GET /v1/jobs/{job_id}/clips/{clip_id}`
+  (`?download=1` for attachment downloads). Deleting a job purges its clips
+  together with its reports. See the
+  [error replay clips contract](api/MOBILE_INTEGRATION.md#error-replay-clips).
+- **Locally (`courtside-ui` & CLI):** Run `courtside-ui --root <video-dir>` to
+  review existing or new sessions in a browser. Clicking any row in **Errors to
+  review**, any `t=...s` citation in the coaching report prose, a timeline stroke
+  tick, or an error-map cell/dot cuts and caches that short window on demand
+  under `<session>_courtside/error_clips/` (streamed with HTTP `206` Range
+  support, `0.25×`/`0.5×`/`1×` speed, loop, and `±2s`/`±3s`/`±5s`/full-rally
+  toggles). To pre-cut clips offline with zero model calls, run
+  `courtside --clips-only <session>_courtside`. See
+  [local pipeline and UI](docs/local-development.md).
 
 Poll every 3–5 seconds in the foreground and back off in the background. Handle
 `succeeded`, `failed`, `cancelled`, and `expired` as terminal states. Fetch fresh
-report URLs when they expire. Uploads support idempotent reservation, URL refresh,
-and multipart recovery. Completed clip checkpoints survive worker retries. Optional
-signed webhooks use a durable outbox; deduplicate deliveries and keep polling for
-recovery. Follow the [recovery and operations guide](api/OPERATIONS.md).
+report and clip URLs when they expire. Uploads support idempotent reservation,
+URL refresh, and multipart recovery. Completed clip checkpoints survive worker
+retries. Optional signed webhooks use a durable outbox; deduplicate deliveries
+and keep polling for recovery. Follow the [recovery and operations guide](api/OPERATIONS.md).
 
 The [mobile integration contract](api/MOBILE_INTEGRATION.md) covers request bodies,
-chunking, errors, retries, WebViews, and webhook verification. Use the checked-in
-[OpenAPI schema](api/openapi.json) to generate a client, or fetch `/openapi.json`
-from the deployed version. No mobile SDK or end-user authentication service is included.
+chunking, error replay clips, errors, retries, WebViews, and webhook verification.
+Use the checked-in [OpenAPI schema](api/openapi.json) to generate a client, or
+fetch `/openapi.json` from the deployed version. No mobile SDK or end-user
+authentication service is included.
 
 ## Deploy on your infrastructure
 
@@ -234,17 +269,18 @@ git diff --check
 
 | Directory | What to change here |
 |---|---|
-| `api/courtside_api/` | HTTP routes, auth, queue, worker, storage, and API configuration |
-| `courtside/` | Segmentation, sampled-frame analysis, prompts/schema, and report generation |
-| `api/tests/`, `tests/` | API regressions and shared pipeline tests |
-| `api/integration/` | Tests against disposable Postgres and S3 services |
+| `api/courtside_api/` | HTTP routes (uploads, jobs, reports, error clips), auth, queue, worker, S3 storage, and config |
+| `courtside/` | Segmentation, sampled-frame analysis, prompts/schema, error clip extraction (`clips.py`), reports, and local `courtside-ui` |
+| `api/tests/`, `tests/` | API regressions (tested standalone without pipeline extras) and shared pipeline/clip tests |
+| `api/integration/` | Tests against disposable Postgres and S3 (Silo) services |
 | `api/scripts/` | Deployment, container startup, contract export, and smoke testing |
 | `cloud/` | Independent Next.js prototype with its own accounts/database; see its [development commands](cloud/README.md#local-development) |
 
 Python dependency ranges are in `pyproject.toml` and `api/requirements.txt`;
 container builds also apply `api/constraints.txt`. The browser app has its own
-lockfile. CI checks Python tests, the API image, DB/storage integration, and the
-browser build/tests. Startup applies checksummed, ordered database migrations.
+lockfile. CI checks Python 3.11/3.12 pipeline tests, standalone API tests, the
+API container image, Postgres/S3 integration tests, and the browser build, tests,
+typecheck, and `npm audit`. Startup applies checksummed, ordered database migrations.
 Read the [upgrade and backup runbook](api/OPERATIONS.md) before updating an existing
 deployment: version 0.2.0 adds required delegated user identity and provider budgets.
 
