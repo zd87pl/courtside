@@ -124,17 +124,95 @@ def _error_clips_index(doc: dict) -> dict[str, dict]:
     return out
 
 
+_BAD_OUTCOMES = ("net", "out_long", "out_wide")
+
+
+def _build_legacy_errors(doc: dict) -> list[dict]:
+    """Pure-Python fallback for legacy session_json docs lacking an errors[] list.
+
+    Keeps the API package decoupled from the full courtside/cv2 pipeline deps.
+    """
+    dur = float(doc.get("video_duration_s") or 0.0)
+    out: list[dict] = []
+    for pos_idx, clip in enumerate(doc.get("clips") or []):
+        if not isinstance(clip, dict) or clip.get("status", "ok") != "ok":
+            continue
+        analysis = clip.get("analysis")
+        if not isinstance(analysis, dict):
+            continue
+        clip_idx = clip.get("index") if isinstance(clip.get("index"), int) else pos_idx
+        r0 = float(analysis.get("start_s") or 0.0)
+        r1 = float(analysis.get("end_s") or r0)
+        for s_idx, st in enumerate(analysis.get("strokes") or []):
+            if not isinstance(st, dict) or st.get("t_s") is None:
+                continue
+            t_s = float(st["t_s"])
+            outcome = str(st.get("outcome") or "unknown")
+            received = str(st.get("received") or "unknown")
+            unforced = outcome in _BAD_OUTCOMES and received in ("easy", "normal")
+            flags = []
+            for kind, field in (("technique", "technique_flags"), ("tactical", "tactical_flags")):
+                for f in st.get(field) or []:
+                    if not isinstance(f, dict) or not f.get("code"):
+                        continue
+                    raw_code = str(f["code"]).strip()
+                    sev = str(f.get("severity") or "low").lower()
+                    if sev not in _SEV_RANK:
+                        sev = "low"
+                    flags.append({
+                        "kind": kind,
+                        "code": raw_code,
+                        "canonical_code": raw_code.lower().replace(" ", "_").replace("-", "_"),
+                        "severity": sev,
+                        "evidence": str(f.get("evidence") or ""),
+                    })
+            flags.sort(key=lambda fl: -_SEV_RANK.get(fl["severity"], 1))
+            causes = ([outcome] if outcome in _BAD_OUTCOMES else []) + (["flag"] if flags else [])
+            if not causes:
+                continue
+            sev_rank = max((_SEV_RANK.get(fl["severity"], 1) for fl in flags), default=0)
+            if outcome in _BAD_OUTCOMES:
+                sev_rank = max(sev_rank, 3 if unforced else 2)
+            severity = {3: "high", 2: "medium", 1: "low"}.get(sev_rank, "low")
+            start_s = round(max(0.0, t_s - 3.0), 2)
+            end_s = round(min(dur, t_s + 3.0) if dur > 0 else t_s + 3.0, 2)
+            if end_s <= start_s:
+                end_s = round(start_s + 1.0, 2)
+            out.append({
+                "id": f"c{clip_idx:03d}_s{s_idx:02d}",
+                "clip_index": clip_idx,
+                "stroke_index": s_idx,
+                "t_s": round(t_s, 2),
+                "t_anchor": round(t_s, 2),
+                "rally_start_s": round(r0, 2),
+                "rally_end_s": round(r1, 2),
+                "player": str(st.get("player") or "unknown"),
+                "stroke": str(st.get("stroke") or "unknown"),
+                "outcome": outcome,
+                "received": received,
+                "unforced": unforced,
+                "severity": severity,
+                "causes": causes,
+                "primary_code": flags[0]["code"] if flags else outcome,
+                "flags": flags,
+                "court_cell": "",
+                "default_window": {
+                    "pre_s": 3.0, "post_s": 3.0, "start_s": start_s, "end_s": end_s,
+                    "duration_s": round(max(0.1, end_s - start_s), 2),
+                    "marker_offset_s": round(max(0.0, t_s - start_s), 2),
+                },
+            })
+    out.sort(key=lambda e: (e["t_s"], e["id"]))
+    return out
+
+
 def _session_errors(doc: dict) -> list[dict]:
     """Return normalized error events from session_json (with legacy fallback)."""
     raw = doc.get("errors")
     if isinstance(raw, list):
         return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)]
     if doc.get("clips"):
-        try:
-            from courtside.clips import build_error_catalog
-            return build_error_catalog(doc)
-        except Exception:
-            return []
+        return _build_legacy_errors(doc)
     return []
 
 

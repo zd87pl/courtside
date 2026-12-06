@@ -24,8 +24,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from .frames import crop_filter
 from .schema import normalize_flag_code
+
+
+def _crop_filter(crop: tuple[int, int, int, int] | None) -> str:
+    if not crop:
+        return ""
+    x, y, w, h = crop
+    return f"crop={w}:{h}:{x}:{y},"
 
 DEFAULT_PRE_S = 3.0
 DEFAULT_POST_S = 3.0
@@ -519,7 +525,7 @@ def cut_error_clip(
     tmp_path = out_path.with_name(f".tmp_{uuid.uuid4().hex[:10]}_{out_path.name}")
 
     vf = (
-        f"{crop_filter(crop)}"
+        f"{_crop_filter(crop)}"
         f"scale='min({max_side},iw)':'min({max_side},ih)'"
         f":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
     )
