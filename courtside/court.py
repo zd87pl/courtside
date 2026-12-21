@@ -165,7 +165,7 @@ _MODEL_PTS = np.array([
 def _cluster_lines(segs: np.ndarray, w: int) -> list[tuple[float, float, float]]:
     """Merge Hough segments into (theta, rho, total_length) lines."""
     raw = []
-    for x1, y1, x2, y2 in segs[:, 0]:
+    for x1, y1, x2, y2 in np.asarray(segs).reshape(-1, 4):
         theta = float(np.arctan2(y2 - y1, x2 - x1)) % np.pi
         rho = float(-x1 * np.sin(theta) + y1 * np.cos(theta))
         raw.append((theta, rho, float(np.hypot(x2 - x1, y2 - y1))))

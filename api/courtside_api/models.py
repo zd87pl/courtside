@@ -15,13 +15,23 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from courtside.tenniserror_schema import (
+    ClipFlagReason,
+    ClipQAStatus,
+    TennisError7Tap,
+    TrackedPlayerProfile,
+)
+
 from .config import DEFAULT_OPENROUTER_MODEL, settings
 
 # Must START alphanumeric: a leading "-" would be consumed as a flag by the
 # child's argparse rather than read as the value of --server-model.
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,119}$")
 TS_RE = re.compile(r"^\d{1,3}(:\d{2}){0,2}(\.\d+)?$")
+MANIFEST_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$")
 
+JobType = Literal["vlm_analyze", "chart_attach", "gpu_track"]
 JobStatus = Literal["awaiting_upload", "queued", "running",
                     "succeeded", "failed", "cancelled", "expired"]
 
@@ -74,6 +84,50 @@ class JobOptions(BaseModel):
     from_ts: str | None = Field(default=None, description="Analyze from this timestamp, e.g. '12:30'.")
     to_ts: str | None = Field(default=None, description="Analyze up to this timestamp.")
 
+    # --- TennisError optional extensions (backward-compatible defaults) ---
+    job_type: JobType = Field(
+        default="vlm_analyze",
+        description="Pipeline mode: 'vlm_analyze' (default VLM), 'chart_attach' (Job 1 full-quality clips, zero VLM), or 'gpu_track' (Job 2 GPU tracking).",
+    )
+    full_quality: bool = Field(
+        default=False,
+        description="Cut native-resolution error clips with no downscaling or auto-cropping (CRF 18).",
+    )
+    allow_clip_download: bool | None = Field(
+        default=None,
+        description="Allow ?download=1 attachment downloads on clips. Defaults to server ALLOW_CLIP_DOWNLOAD_DEFAULT (False) for TennisError jobs.",
+    )
+    clip_post_result_s: float | None = Field(
+        default=None, ge=0.2, le=10.0,
+        description="Optional hold duration after bounce / net contact (seconds).",
+    )
+    clip_flight_s: float | None = Field(
+        default=None, ge=0.2, le=10.0,
+        description="Optional fallback ball flight time when t_result_s is unknown (seconds).",
+    )
+    retain_source_after_job: bool = Field(
+        default=False,
+        description="Keep the uploaded full-quality source video after completion so follow-up jobs (e.g. GPU tracking) can run.",
+    )
+    tracked_player: TrackedPlayerProfile | None = Field(
+        default=None,
+        description="Optional tracked-player identity profile (shirt color + handedness).",
+    )
+    manifest_key: str | None = Field(
+        default=None,
+        description="Optional storage key for an attached ChartedMatchManifest JSON.",
+    )
+
+    @field_validator("manifest_key")
+    @classmethod
+    def _check_manifest_key(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not MANIFEST_KEY_RE.match(v) or ".." in v.split("/"):
+            raise ValueError("manifest_key must be a safe relative object key without '..'")
+        return v
+
     @field_validator("model")
     @classmethod
     def _check_model(cls, v: str | None) -> str | None:
@@ -94,8 +148,37 @@ class JobOptions(BaseModel):
             raise ValueError("timestamps look like 'SS', 'MM:SS' or 'HH:MM:SS'")
         return v
 
-    def to_argv(self, video: str, out_dir: str, server_url: str, default_model: str) -> list[str]:
+    def to_argv(self, video: str, out_dir: str, server_url: str, default_model: str,
+                *, manifest_path: str | None = None) -> list[str]:
         """Render the CLI invocation. `video` and `out_dir` are server-controlled paths."""
+        if self.job_type in ("chart_attach", "gpu_track"):
+            argv = [
+                sys.executable, "-m", "courtside.analyze",
+                "--out", out_dir,
+            ]
+            if manifest_path:
+                argv += ["--attach-chart", manifest_path]
+            if self.full_quality or self.job_type == "chart_attach":
+                argv += ["--full-quality"]
+            if self.job_type == "gpu_track":
+                argv += ["--gpu-track"]
+            argv += ["--clip-pre", str(self.clip_pre_s)]
+            if self.clip_post_result_s is not None:
+                argv += ["--clip-post-result", str(self.clip_post_result_s)]
+            if self.clip_flight_s is not None:
+                argv += ["--clip-flight", str(self.clip_flight_s)]
+            if self.allow_clip_download is True:
+                argv += ["--allow-download"]
+            elif self.allow_clip_download is False:
+                argv += ["--no-download"]
+            if self.tracked_player is not None:
+                argv += [
+                    "--tracked-shirt", self.tracked_player.shirt_color,
+                    "--tracked-hand", self.tracked_player.handedness,
+                ]
+            argv += ["--", video]
+            return argv
+
         argv = [
             sys.executable, "-m", "courtside.analyze",
             "--out", out_dir,
@@ -146,6 +229,14 @@ class CreateUploadRequest(BaseModel):
     multipart: bool = Field(
         default=False,
         description="Resumable chunked upload. Strongly recommended on cellular.",
+    )
+    full_quality: bool = Field(
+        default=False,
+        description="Set true when uploading full-resolution footage for chart_attach or gpu_track.",
+    )
+    job_type: JobType = Field(
+        default="vlm_analyze",
+        description="Intended job type for upload validation messaging.",
     )
 
 
@@ -290,6 +381,73 @@ class ErrorClip(BaseModel):
         default=None,
         description="UTC timestamp when clip_url expires; call GET /v1/jobs/{job_id}/clips again to refresh.",
     )
+    thumbnail_url: str | None = Field(
+        default=None,
+        description="Short-lived presigned storage URL for the contact thumbnail JPEG extracted from the cut clip.",
+    )
+    thumbnail_offset_s: float | None = Field(
+        default=None,
+        description="Seconds from the start of the clip where the thumbnail still was extracted.",
+    )
+    evidence_clip_url: str | None = Field(
+        default=None,
+        description="Short-lived presigned storage URL for the marked GPU evidence MP4 clip (when available).",
+    )
+    qa_status: ClipQAStatus | None = Field(
+        default=None,
+        description="Clip QA status ('pending' | 'attached' | 'needs_review' | 'flagged').",
+    )
+    qa_reasons: list[str] = Field(
+        default_factory=list,
+        description="Structured flag reason codes explaining why a clip is flagged or needs review.",
+    )
+    qa_notes: str | None = Field(
+        default=None,
+        description="Reviewer notes on this clip.",
+    )
+    download_allowed: bool = Field(
+        default=False,
+        description="Whether ?download=1 attachment downloads are permitted for this clip.",
+    )
+    tenniserror_taps: TennisError7Tap | None = Field(
+        default=None,
+        description="Optional TennisError 7-tap metadata (uncertain fields stay value=None).",
+    )
+
+
+class ClipQAReviewRequest(BaseModel):
+    """Reviewer QA update for one error clip. Substitution is structurally forbidden."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: ClipQAStatus
+    reasons: list[ClipFlagReason] = Field(default_factory=list)
+    notes: str = Field(default="", max_length=2000)
+    reviewed_by: str | None = Field(default=None, max_length=200)
+    substituted: Literal[False] = False
+
+
+class ClipQAReviewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    job_id: str
+    clip_id: str
+    status: ClipQAStatus
+    reasons: list[str] = Field(default_factory=list)
+    notes: str = ""
+    reviewed_by: str | None = None
+    reviewed_at: datetime
+    substituted: Literal[False] = False
+
+
+class AttachManifestResponse(BaseModel):
+    job_id: str
+    manifest_key: str
+    match_id: str
+    expected_error_count: int
+    errors_count: int
+    serves_count: int = 0
 
 
 class ErrorClipList(BaseModel):

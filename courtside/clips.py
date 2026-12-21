@@ -14,6 +14,7 @@ Used in two modes:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -22,9 +23,12 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .schema import normalize_flag_code
+
+if TYPE_CHECKING:
+    from .tenniserror_schema import ChartedErrorInput, ChartedMatchManifest, ClipTimingConfig
 
 
 def _crop_filter(crop: tuple[int, int, int, int] | None) -> str:
@@ -507,41 +511,82 @@ def cut_error_clip(
     max_side: int = DEFAULT_MAX_SIDE,
     crop: tuple[int, int, int, int] | None = None,
     timeout_s: int = 120,
+    full_quality: bool = False,
+    crf: int = 18,
+    codec: str = "libx264",
+    max_window_s: float | None = None,
 ) -> Path:
     """Cut a short, browser-playable H.264/AAC MP4 slice around an error.
 
     Re-encodes only the requested window so iPhone HEVC ``.mov`` and 4K files
     play reliably across Safari, Chrome, Firefox, and mobile WebViews.
     Writes atomically via a temporary file in ``out_path.parent``.
+
+    When ``full_quality=True`` (TennisError Job 1 mode):
+      - uses two-stage frame-accurate streaming seek (coarse ``-ss`` before
+        ``-i``, fine ``-ss`` after ``-i``)
+      - preserves native resolution (NO downscale, NO crop)
+      - encodes with ``libx264 -preset medium -crf <crf>`` (or optional macOS
+        ``h264_videotoolbox``), ``yuv420p``, ``aac 128k``, ``-fps_mode cfr``,
+        and ``-movflags +faststart``.
     """
     src = video.resolve()
     if not src.is_file():
         raise SourceMissingError(f"Source video not found: {src}")
 
-    dur = max(0.5, min(MAX_WINDOW_S, float(end_s) - float(start_s)))
+    cap = MAX_WINDOW_S if max_window_s is None else max(0.5, float(max_window_s))
+    min_dur = 0.1 if full_quality else 0.5
+    dur = max(min_dur, min(cap, float(end_s) - float(start_s)))
     start = max(0.0, float(start_s))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".tmp_{uuid.uuid4().hex[:10]}_{out_path.name}")
 
-    vf = (
-        f"{_crop_filter(crop)}"
-        f"scale='min({max_side},iw)':'min({max_side},ih)'"
-        f":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
-    )
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-ss", f"{start:.3f}",
-        "-i", str(src),
-        "-t", f"{dur:.3f}",
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "96k", "-ac", "2",
-        "-movflags", "+faststart",
-        "-f", "mp4",
-        str(tmp_path),
-    ]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if full_quality:
+        coarse = max(0.0, start - 2.0)
+        fine = max(0.0, start - coarse)
+        cmd.extend(["-ss", f"{coarse:.3f}", "-i", str(src)])
+        if fine > 0.0:
+            cmd.extend(["-ss", f"{fine:.3f}"])
+        cmd.extend(["-t", f"{dur:.3f}"])
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+        if codec == "h264_videotoolbox":
+            vt_q = max(1, min(100, int(round(100 - int(crf) * 1.8))))
+            cmd.extend(["-c:v", "h264_videotoolbox", "-q:v", str(vt_q), "-pix_fmt", "yuv420p"])
+        elif codec == "libx264":
+            cmd.extend([
+                "-c:v", "libx264", "-preset", "medium",
+                "-crf", str(int(crf)), "-pix_fmt", "yuv420p",
+            ])
+        else:
+            cmd.extend(["-c:v", str(codec), "-pix_fmt", "yuv420p"])
+        cmd.extend([
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+            "-fps_mode", "cfr",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            str(tmp_path),
+        ])
+    else:
+        vf = (
+            f"{_crop_filter(crop)}"
+            f"scale='min({max_side},iw)':'min({max_side},ih)'"
+            f":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+        )
+        cmd.extend([
+            "-ss", f"{start:.3f}",
+            "-i", str(src),
+            "-t", f"{dur:.3f}",
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            str(tmp_path),
+        ])
+
     try:
         subprocess.run(cmd, check=True, timeout=timeout_s, capture_output=True)
         if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
@@ -558,6 +603,393 @@ def cut_error_clip(
     except OSError as e:
         tmp_path.unlink(missing_ok=True)
         raise ClipError(f"could not run ffmpeg: {e}") from e
+
+
+def _safe_clip_stem(error_id: str) -> str:
+    """Validate an external manifest ``error_id`` for safe filename usage."""
+    eid = (error_id or "").strip()
+    if (
+        not eid
+        or eid in (".", "..")
+        or ".." in eid
+        or "/" in eid
+        or "\\" in eid
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", eid)
+    ):
+        raise ClipError(f"Unsafe or invalid manifest error_id: {error_id!r}")
+    return eid
+
+
+def compute_manifest_window(
+    error: ChartedErrorInput,
+    video_duration_s: float,
+    timing: ClipTimingConfig,
+) -> tuple[float, float] | None:
+    """Compute ``(start_s, end_s)`` for a charted error without clamping OOB timestamps.
+
+    Returns ``None`` whenever ``t_contact_s`` is missing, non-finite, negative,
+    or exceeds ``video_duration_s`` (when ``video_duration_s > 0``) so callers
+    flag ``timestamp_out_of_range`` rather than silently shifting or clamping.
+    """
+    t_contact = _num(error.t_contact_s)
+    if t_contact is None or t_contact < 0.0:
+        return None
+    if video_duration_s > 0.0 and t_contact > video_duration_s:
+        return None
+
+    t_result = _num(error.t_result_s)
+    result_val = None
+    if error.taps is not None and error.taps.result is not None:
+        result_val = error.taps.result.value
+    flight_s = timing.flight_for_result(result_val)
+
+    start_s = max(0.0, t_contact - float(timing.pre_shot_s))
+    if t_result is not None:
+        if t_result < 0.0:
+            return None
+        anchor_end = max(t_contact, t_result)
+        end_s = anchor_end + float(timing.post_result_s)
+    else:
+        end_s = t_contact + float(flight_s) + float(timing.post_result_s)
+
+    if video_duration_s > 0.0:
+        end_s = min(float(video_duration_s), end_s)
+
+    max_win = float(timing.max_window_s)
+    if end_s - start_s > max_win:
+        end_s = start_s + max_win
+        if t_contact > end_s - 0.5:
+            end_s = min(video_duration_s, t_contact + 0.5) if video_duration_s > 0.0 else t_contact + 0.5
+            start_s = max(0.0, end_s - max_win)
+
+    start_r = round(start_s, 3)
+    end_r = round(end_s, 3)
+    if end_r <= start_r:
+        return None
+    return (start_r, end_r)
+
+
+def ffprobe_clip_metadata(path: Path) -> dict[str, Any]:
+    """Inspect a cut clip with ``ffprobe`` and return structured metadata."""
+    p = Path(path)
+    meta: dict[str, Any] = {
+        "path": str(p),
+        "ok": False,
+        "duration_s": 0.0,
+        "width": 0,
+        "height": 0,
+        "codec_name": "",
+        "nb_frames": 0,
+        "size_bytes": 0,
+        "error": None,
+    }
+    if not p.is_file():
+        meta["error"] = "file_missing"
+        return meta
+    try:
+        size_bytes = p.stat().st_size
+    except OSError as e:
+        meta["error"] = str(e)
+        return meta
+    meta["size_bytes"] = size_bytes
+    if size_bytes <= 0:
+        meta["error"] = "empty_file"
+        return meta
+
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries",
+                "stream=width,height,codec_name,nb_frames,duration,avg_frame_rate:stream_side_data=rotation:format=duration,size",
+                "-of", "json", str(p),
+            ],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        meta["error"] = f"ffprobe_failed: {e}"
+        return meta
+
+    if proc.returncode != 0:
+        meta["error"] = (proc.stderr or "").strip()[:240] or f"ffprobe_exit_{proc.returncode}"
+        return meta
+
+    try:
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        if not streams:
+            meta["error"] = "no_video_stream"
+            return meta
+        stream = streams[0]
+        fmt = data.get("format") or {}
+
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
+        rot = 0
+        for sd in stream.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = int(sd["rotation"])
+        if abs(rot) % 180 == 90:
+            width, height = height, width
+
+        dur_raw = fmt.get("duration") or stream.get("duration")
+        duration_s = 0.0
+        try:
+            duration_s = float(dur_raw)
+        except (TypeError, ValueError):
+            duration_s = 0.0
+        if not math.isfinite(duration_s):
+            duration_s = 0.0
+
+        nb_frames = 0
+        nb_raw = stream.get("nb_frames")
+        try:
+            nb_frames = int(nb_raw)
+        except (TypeError, ValueError):
+            nb_frames = 0
+
+        if nb_frames <= 0:
+            pkt_proc = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-count_packets", "-show_entries", "stream=nb_read_packets",
+                    "-of", "default=noprint_wrappers=1:nokey=1", str(p),
+                ],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            try:
+                nb_frames = int(pkt_proc.stdout.strip())
+            except (TypeError, ValueError):
+                nb_frames = 0
+
+        meta["duration_s"] = round(duration_s, 4)
+        meta["width"] = width
+        meta["height"] = height
+        meta["codec_name"] = str(stream.get("codec_name") or "")
+        meta["nb_frames"] = nb_frames
+        meta["ok"] = width > 0 and height > 0 and duration_s > 0.0 and nb_frames > 0
+        if not meta["ok"] and not meta["error"]:
+            meta["error"] = "invalid_stream_metadata"
+        return meta
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+        meta["error"] = f"ffprobe_parse_error: {e}"
+        return meta
+
+
+def extract_clip_thumbnail(
+    clip_path: Path,
+    offset_s: float,
+    out_path: Path,
+    *,
+    max_side: int = 960,
+    quality: int = 2,
+) -> Path:
+    """Extract a representative JPEG still directly from the cut clip MP4 itself.
+
+    NEVER reads the full source video — guarantees by construction that the
+    thumbnail matches what the viewer sees when tapping the error clip.
+    Uses output-seeking (``-i clip -ss offset``) for frame-exact alignment on
+    short CFR clips and atomic temp write + ``os.replace()``.
+    """
+    src = Path(clip_path).resolve()
+    if not src.is_file() or src.stat().st_size == 0:
+        raise ClipError(f"Cut clip missing or empty: {src}")
+
+    meta = ffprobe_clip_metadata(src)
+    clip_dur = meta["duration_s"] if meta.get("ok") else 0.0
+    raw_off = _num(offset_s)
+    off = 0.0 if raw_off is None else max(0.0, raw_off)
+    if clip_dur > 0.0:
+        off = min(off, max(0.0, clip_dur - 0.1))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".tmp_{uuid.uuid4().hex[:10]}_{out_path.name}")
+
+    vf = (
+        f"scale='if(gte(iw,ih),min({int(max_side)},iw),-2)'"
+        f":'if(gte(iw,ih),-2,min({int(max_side)},ih))':flags=lanczos"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src),
+        "-ss", f"{off:.3f}",
+        "-frames:v", "1",
+        "-q:v", str(int(quality)),
+        "-vf", vf,
+        str(tmp_path),
+    ]
+    try:
+        subprocess.run(cmd, check=True, timeout=60, capture_output=True)
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise ClipError("ffmpeg produced an empty thumbnail")
+        os.replace(tmp_path, out_path)
+        return out_path
+    except subprocess.TimeoutExpired as e:
+        tmp_path.unlink(missing_ok=True)
+        raise ClipError("ffmpeg timed out while extracting thumbnail") from e
+    except subprocess.CalledProcessError as e:
+        tmp_path.unlink(missing_ok=True)
+        stderr = (e.stderr or b"").decode(errors="replace").strip()
+        raise ClipError(f"thumbnail extraction failed ({e.returncode}): {stderr[:240]}") from e
+    except OSError as e:
+        tmp_path.unlink(missing_ok=True)
+        raise ClipError(f"could not extract thumbnail: {e}") from e
+
+
+def cut_manifest_clips(
+    manifest: ChartedMatchManifest,
+    source_video: Path,
+    out_dir: Path,
+    *,
+    timing: ClipTimingConfig | None = None,
+    full_quality: bool = True,
+    crf: int = 18,
+    codec: str = "libx264",
+) -> list[dict[str, Any]]:
+    """Cut one clip + thumbnail per charted error preserving exact order & count.
+
+    Strict TennisError Job 1 invariants:
+      - ``len(results) == len(manifest.errors)`` (1:1; zero drops/dedup/substitutions)
+      - never silently clamps out-of-range timestamps
+      - thumbnail is extracted strictly from the cut clip MP4 itself
+    """
+    from .frames import probe_duration, probe_resolution
+    from .tenniserror_schema import ClipTimingConfig as _ClipTimingConfig
+
+    cfg = timing if timing is not None else _ClipTimingConfig()
+    out_root = Path(out_dir)
+    clips_dir = out_root / "error_clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    src_path = Path(source_video)
+    src_exists = src_path.is_file()
+    src_dur = 0.0
+    src_w = 0
+    src_h = 0
+    if src_exists:
+        try:
+            src_dur = probe_duration(src_path)
+        except (subprocess.CalledProcessError, OSError):
+            src_dur = 0.0
+        res = probe_resolution(src_path)
+        if res:
+            src_w, src_h = res
+
+    results: list[dict[str, Any]] = []
+    for err in manifest.errors:
+        base: dict[str, Any] = {
+            "error_id": err.error_id,
+            "player_id": err.player_id,
+            "point_index": err.point_index,
+            "rally_index": err.rally_index,
+            "t_contact_s": err.t_contact_s,
+            "t_result_s": err.t_result_s,
+            "start_s": None,
+            "end_s": None,
+            "expected_duration_s": None,
+            "duration_s": None,
+            "marker_offset_s": None,
+            "thumbnail_offset_s": None,
+            "clip_path": None,
+            "clip_relpath": None,
+            "thumbnail_path": None,
+            "thumbnail_relpath": None,
+            "metadata": None,
+            "source_width": src_w or None,
+            "source_height": src_h or None,
+            "full_quality": full_quality,
+            "ok": False,
+            "error_reason": None,
+            "error_message": "",
+            "source_row_ref": err.source_row_ref,
+            "taps": err.taps.model_dump(mode="json"),
+        }
+
+        if not src_exists:
+            base["error_reason"] = "source_video_missing"
+            base["error_message"] = f"Source video not found: {src_path}"
+            results.append(base)
+            continue
+
+        if err.t_contact_s is None:
+            base["error_reason"] = "timestamp_missing"
+            base["error_message"] = f"Error '{err.error_id}' is missing t_contact_s"
+            results.append(base)
+            continue
+
+        win = compute_manifest_window(err, src_dur, cfg)
+        if win is None:
+            base["error_reason"] = "timestamp_out_of_range"
+            base["error_message"] = (
+                f"Error '{err.error_id}' t_contact_s={err.t_contact_s} "
+                f"is outside [0, {src_dur:.3f}]"
+            )
+            results.append(base)
+            continue
+
+        start_s, end_s = win
+        expected_dur = round(end_s - start_s, 3)
+        base["start_s"] = start_s
+        base["end_s"] = end_s
+        base["expected_duration_s"] = expected_dur
+        base["marker_offset_s"] = round(max(0.0, min(expected_dur, float(err.t_contact_s) - start_s)), 3)
+
+        try:
+            stem = _safe_clip_stem(err.error_id)
+        except ClipError as e:
+            base["error_reason"] = "other"
+            base["error_message"] = str(e)
+            results.append(base)
+            continue
+
+        clip_path = clips_dir / f"{stem}.mp4"
+        thumb_path = clips_dir / f"{stem}.jpg"
+
+        try:
+            cut_error_clip(
+                src_path,
+                start_s,
+                end_s,
+                clip_path,
+                full_quality=full_quality,
+                crf=crf,
+                codec=codec,
+                max_window_s=cfg.max_window_s,
+            )
+        except ClipError as e:
+            base["error_reason"] = "ffmpeg_cut_failed"
+            base["error_message"] = str(e)
+            results.append(base)
+            continue
+
+        meta = ffprobe_clip_metadata(clip_path)
+        clip_dur = meta["duration_s"] if meta.get("ok") else expected_dur
+        thumb_off = round(max(0.0, min(max(0.0, clip_dur - 0.1), float(err.t_contact_s) - start_s)), 3)
+        base["clip_path"] = str(clip_path)
+        base["clip_relpath"] = f"error_clips/{clip_path.name}"
+        base["metadata"] = meta
+        base["duration_s"] = meta["duration_s"] if meta.get("ok") else None
+        base["thumbnail_offset_s"] = thumb_off
+
+        if not meta.get("ok"):
+            base["error_reason"] = "ffmpeg_cut_failed"
+            base["error_message"] = f"ffprobe validation failed: {meta.get('error')}"
+            results.append(base)
+            continue
+
+        try:
+            extract_clip_thumbnail(clip_path, thumb_off, thumb_path)
+            base["thumbnail_path"] = str(thumb_path)
+            base["thumbnail_relpath"] = f"error_clips/{thumb_path.name}"
+            base["ok"] = True
+        except ClipError as e:
+            base["error_reason"] = "thumbnail_extraction_failed"
+            base["error_message"] = str(e)
+
+        results.append(base)
+
+    return results
 
 
 def validate_error_id(error_id: str) -> str:

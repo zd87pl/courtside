@@ -12,7 +12,8 @@ from __future__ import annotations
 import re
 
 PHASES = ("queued", "downloading", "segmenting", "extracting",
-          "analyzing", "reporting", "done")
+          "analyzing", "cutting_clips", "tracking_players",
+          "tracking_ball", "qa_validation", "reporting", "done")
 
 _ANALYZE_RE = re.compile(r"\[(\d+)/(\d+)\]\s+analyzing")
 _CLIP_RE = re.compile(r"clip \d+\s")
@@ -60,6 +61,14 @@ class Progress:
             self._advance("reporting", 93)
         elif "error replay clip" in s or s.startswith("error clip "):
             self._advance("reporting", 96)
+        elif "cutting manifest clip" in s or "cutting full-quality clip" in s or "cutting_clips" in s:
+            self._advance("cutting_clips", 45)
+        elif "tracking players" in s or "tracking_players" in s or "player tracking" in s:
+            self._advance("tracking_players", 55)
+        elif "tracking ball" in s or "tracking_ball" in s or "ball tracking" in s:
+            self._advance("tracking_ball", 70)
+        elif "qa validation" in s or "qa_validation" in s or "validating clips" in s or "clip qa" in s:
+            self._advance("qa_validation", 85)
 
     def _advance(self, phase: str, pct: int) -> None:
         # Monotonic: a late stray line must never walk the bar backwards.

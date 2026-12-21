@@ -144,6 +144,30 @@ account/user; the header does not replace your login system. The smoke script se
 Use `/docs` or `/openapi.json` for request models and the integration guide for
 retry, polling, WebView, and webhook behavior.
 
+## TennisError modes (`chart_attach` & `gpu_track`)
+
+In addition to `vlm_analyze`, the API supports two TennisError job types backed
+by migration `api/courtside_api/migrations/004_tenniserror.sql` and dual
+`WORKER_KIND=cpu|gpu` queue routing:
+
+- **`chart_attach` (CPU worker, zero VLM spend):** Attach a validated
+  `ChartedMatchManifest` via `POST /v1/jobs/{job_id}/manifest`, then start with
+  `options.job_type: "chart_attach"` and `options.full_quality: true`.
+- **`gpu_track` (GPU worker, `api/Dockerfile.gpu`):** Requires
+  `ENABLE_GPU_TRACKING=true` on the API and a worker running with
+  `WORKER_KIND=gpu`, `ENABLE_VLM=false`, and TrackNetV4 Type B ONNX weights
+  (`COURTSIDE_TRACKNET_ONNX`).
+- **Additional endpoints:**
+  - `POST /v1/jobs/{job_id}/manifest` — validate & store a `ChartedMatchManifest`
+  - `GET /v1/jobs/{job_id}/clips/{clip_id}/thumbnail` — `307` redirect to contact JPEG
+  - `GET /v1/jobs/{job_id}/clips/{clip_id}/evidence` — `307` redirect to marked GPU evidence MP4
+  - `POST /v1/jobs/{job_id}/clips/{clip_id}/qa` — record a QA review (`substituted` is structurally `false`)
+- Workers fail fast with `error_code: "missing_manifest"` if a `chart_attach` or
+  `gpu_track` job lacks `manifest_key`.
+
+See [docs/tenniserror.md](../docs/tenniserror.md) for full request/response
+schemas, `curl` examples, TrackNetV4 setup, and S3/Cloudflare R2 configuration.
+
 ## Validation
 
 From the repository root, with Python 3.11+ and ffmpeg installed:

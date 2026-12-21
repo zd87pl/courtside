@@ -38,6 +38,8 @@ ARTIFACTS = (
     ("report.html", "text/html; charset=utf-8"),
     ("session_report.md", "text/markdown; charset=utf-8"),
     ("court_anchor.jpg", "image/jpeg"),
+    ("chart_manifest.json", "application/json"),
+    ("error_clips_qa.json", "application/json"),
 )
 
 _shutdown = threading.Event()
@@ -60,11 +62,12 @@ def _summary_from_session(doc: dict) -> dict:
     clips = doc.get("clips") or []
     return {
         "video_duration_s": doc.get("video_duration_s"),
-        "clips_total": len(clips) or None,
-        "clips_done": sum(c.get("status") == "ok" for c in clips),
+        "clips_total": len(clips) or facts.get("expected_error_count") or None,
+        "clips_done": (sum(c.get("status") == "ok" for c in clips)
+                       if clips else (facts.get("qa_summary") or {}).get("counts", {}).get("attached", 0)),
         "rallies": facts.get("rallies"),
         "strokes": facts.get("strokes"),
-        "error_clips": len(doc.get("_error_clips") or {}),
+        "error_clips": sum(1 for v in (doc.get("_error_clips") or {}).values() if v.get("relpath")),
     }
 
 
@@ -86,6 +89,25 @@ def _slim_session(doc: dict) -> dict:
 
 class JobStopped(RuntimeError):
     pass
+
+
+class InvalidJob(ValueError):
+    """Raised when a job fails pre-flight validation before pipeline execution."""
+
+
+def _resolve_job_type(job: dict, options: dict | JobOptions | None = None) -> str:
+    """Resolve effective job_type from options and job row without downgrading non-VLM jobs."""
+    if isinstance(options, JobOptions):
+        opt_type = options.job_type
+    else:
+        raw_opts = options if options is not None else job.get("options")
+        opt_type = raw_opts.get("job_type") if isinstance(raw_opts, dict) else None
+    if isinstance(opt_type, str) and opt_type.strip() and opt_type.strip() != "vlm_analyze":
+        return opt_type.strip()
+    row_type = job.get("job_type")
+    if isinstance(row_type, str) and row_type.strip():
+        return row_type.strip()
+    return "vlm_analyze"
 
 
 class Lease:
@@ -133,6 +155,21 @@ class Lease:
 def _run_pipeline(job: dict, work: Path, lease: Lease) -> tuple[int, list[str], Progress]:
     s = settings()
     opts = JobOptions.model_validate(job["options"] or {})
+    job_type = _resolve_job_type(job, opts)
+    if job_type != opts.job_type:
+        opts = opts.model_copy(update={"job_type": job_type})
+    is_vlm = job_type == "vlm_analyze"
+    manifest_key = opts.manifest_key.strip() if opts.manifest_key is not None else ""
+    if not is_vlm:
+        if not manifest_key:
+            raise InvalidJob(f"{job_type} job requires manifest_key; refusing to enter VLM pipeline.")
+        allowed_prefixes = (
+            f"manifests/{job['account_id']}/{job['id']}/",
+            f"uploads/{job['account_id']}/{job['id']}/",
+        )
+        if not manifest_key.startswith(allowed_prefixes) or ".." in manifest_key.split("/"):
+            raise RuntimeError("Invalid manifest location for job")
+
     video = work / "source" / Path(job["video_key"]).name
     out_dir = work / "out"
     before = storage.head(job["video_key"])
@@ -142,10 +179,29 @@ def _run_pipeline(job: dict, work: Path, lease: Lease) -> tuple[int, list[str], 
         raise RuntimeError("Source changed during download")
     checkpoints.restore(job, work, after["etag"])
     lease.check()
-    argv = opts.to_argv(str(video), str(out_dir), s.openrouter_url, s.default_model)
-    argv.insert(argv.index("--"), "--resume")
+    manifest_path: str | None = None
+    if not is_vlm:
+        m_dest = work / "input" / "chart_manifest.json"
+        storage.download(manifest_key, m_dest, callback=lease.check)
+        manifest_path = str(m_dest)
+    if job_type == "gpu_track":
+        try:
+            from courtside.tracking import tracking_available
+            if not tracking_available():
+                raise RuntimeError("GPU tracking extra is not installed on this worker")
+        except ImportError as exc:
+            raise RuntimeError("GPU tracking module is not available on this worker") from exc
+    if is_vlm:
+        argv = opts.to_argv(str(video), str(out_dir), s.openrouter_url, s.default_model)
+        argv.insert(argv.index("--"), "--resume")
+    else:
+        argv = opts.to_argv(str(video), str(out_dir), s.openrouter_url, s.default_model,
+                            manifest_path=manifest_path)
     env = dict(os.environ)
-    env["OPENROUTER_API_KEY"] = s.openrouter_api_key
+    if is_vlm and s.enable_vlm:
+        env["OPENROUTER_API_KEY"] = s.openrouter_api_key
+    else:
+        env.pop("OPENROUTER_API_KEY", None)
     env["PYTHONUNBUFFERED"] = "1"
     env["COURTSIDE_JOB_ID"] = str(job["id"])
     env["COURTSIDE_JOB_ATTEMPT"] = str(job["attempts"])
@@ -209,16 +265,19 @@ def _kill(proc: subprocess.Popen) -> None:
             continue
 
 
-def _safe_error_clip_path(out_dir: Path, rel: str) -> Path | None:
-    """Resolve an error_clips/*.mp4 path strictly under out_dir/error_clips."""
-    if not isinstance(rel, str) or not rel.startswith("error_clips/") or not rel.endswith(".mp4"):
+def _safe_subdir_file(out_dir: Path, subdir: str, rel: str, suffix: str) -> Path | None:
+    """Resolve a {subdir}/*{suffix} path strictly under out_dir/{subdir}."""
+    prefix = f"{subdir}/"
+    if not isinstance(rel, str) or not rel.startswith(prefix) or not rel.endswith(suffix):
         return None
-    clips_root = (out_dir / "error_clips").resolve()
+    if ".." in rel.split("/"):
+        return None
+    root = (out_dir / subdir).resolve()
     try:
         target = (out_dir / rel).resolve()
     except OSError:
         return None
-    if clips_root not in target.parents or not target.is_file():
+    if root not in target.parents or not target.is_file():
         return None
     try:
         if target.stat().st_size <= 0:
@@ -228,8 +287,13 @@ def _safe_error_clip_path(out_dir: Path, rel: str) -> Path | None:
     return target
 
 
+def _safe_error_clip_path(out_dir: Path, rel: str) -> Path | None:
+    """Resolve an error_clips/*.mp4 path strictly under out_dir/error_clips."""
+    return _safe_subdir_file(out_dir, "error_clips", rel, ".mp4")
+
+
 def _publish(job: dict, out_dir: Path, lease: Lease) -> tuple[str, dict]:
-    """Upload report artifacts and pre-cut error clips; return (prefix, session doc)."""
+    """Upload report artifacts, error clips, thumbnails, evidence clips, and tracking JSON."""
     prefix = storage.report_prefix(job["account_id"], job["id"]) + f"/attempt-{job['attempts']}"
     session_path = out_dir / "session.json"
     doc = json.loads(session_path.read_text()) if session_path.is_file() else {}
@@ -242,26 +306,100 @@ def _publish(job: dict, out_dir: Path, lease: Lease) -> tuple[str, dict]:
             doc["_artifacts"].append(name)
 
     uploaded_clips: dict[str, dict] = {}
-    for err in doc.get("errors") or []:
+    uploaded_evidence: dict[str, dict] = {}
+    error_entries = doc.get("errors") or doc.get("tenniserror_rows") or doc.get("error_clips") or []
+    for err in error_entries:
         if not isinstance(err, dict):
             continue
-        eid = err.get("id")
+        eid = err.get("id") or err.get("error_id")
+        if not isinstance(eid, str) or not eid:
+            continue
         rel = err.get("clip_relpath")
-        if not isinstance(eid, str) or not eid or not rel:
-            continue
-        target = _safe_error_clip_path(out_dir, rel)
-        if target is None:
-            err.pop("clip_relpath", None)
-            continue
-        storage.upload(target, f"{prefix}/{rel}", "video/mp4", callback=lease.check)
-        size = target.stat().st_size
-        err["clip_bytes"] = size
-        uploaded_clips[eid] = {
-            "relpath": rel,
-            "size_bytes": size,
-            "content_type": "video/mp4",
-        }
+        if rel:
+            target = _safe_error_clip_path(out_dir, rel)
+            if target is None:
+                err.pop("clip_relpath", None)
+            else:
+                storage.upload(target, f"{prefix}/{rel}", "video/mp4", callback=lease.check)
+                size = target.stat().st_size
+                err["clip_bytes"] = size
+                uploaded_clips[eid] = {
+                    "relpath": rel,
+                    "size_bytes": size,
+                    "content_type": "video/mp4",
+                }
+        thumb_rel = err.get("thumbnail_relpath") or f"error_clips/{eid}.jpg"
+        thumb_target = _safe_subdir_file(out_dir, "error_clips", thumb_rel, ".jpg")
+        if thumb_target is not None:
+            storage.upload(thumb_target, f"{prefix}/{thumb_rel}", "image/jpeg", callback=lease.check)
+            entry = uploaded_clips.setdefault(eid, {"relpath": None, "size_bytes": None, "content_type": None})
+            entry["thumbnail_relpath"] = thumb_rel
+            entry["thumbnail_bytes"] = thumb_target.stat().st_size
+            if err.get("thumbnail_offset_s") is not None:
+                entry["thumbnail_offset_s"] = err.get("thumbnail_offset_s")
+        elif "thumbnail_relpath" in err:
+            err.pop("thumbnail_relpath", None)
+
+        ev_rel = err.get("evidence_clip_relpath") or f"evidence_clips/{eid}.mp4"
+        ev_target = _safe_subdir_file(out_dir, "evidence_clips", ev_rel, ".mp4")
+        if ev_target is not None:
+            storage.upload(ev_target, f"{prefix}/{ev_rel}", "video/mp4", callback=lease.check)
+            ev_size = ev_target.stat().st_size
+            uploaded_evidence[eid] = {
+                "relpath": ev_rel,
+                "size_bytes": ev_size,
+                "content_type": "video/mp4",
+            }
+            err["evidence_clip_bytes"] = ev_size
+        elif "evidence_clip_relpath" in err:
+            err.pop("evidence_clip_relpath", None)
+
+    tracking_dir = out_dir / "tracking"
+    uploaded_tracking: list[str] = []
+    if tracking_dir.is_dir():
+        for tp in sorted(tracking_dir.glob("*.json")):
+            rel = f"tracking/{tp.name}"
+            target = _safe_subdir_file(out_dir, "tracking", rel, ".json")
+            if target is not None:
+                storage.upload(target, f"{prefix}/{rel}", "application/json", callback=lease.check)
+                uploaded_tracking.append(rel)
+
+    # Also upload any standalone thumbnails/evidence clips not referenced on errors[].
+    thumbs_dir = out_dir / "error_clips"
+    if thumbs_dir.is_dir():
+        for jpg in sorted(thumbs_dir.glob("*.jpg")):
+            rel = f"error_clips/{jpg.name}"
+            eid = jpg.stem
+            if eid in uploaded_clips and uploaded_clips[eid].get("thumbnail_relpath"):
+                continue
+            target = _safe_subdir_file(out_dir, "error_clips", rel, ".jpg")
+            if target is not None:
+                storage.upload(target, f"{prefix}/{rel}", "image/jpeg", callback=lease.check)
+                entry = uploaded_clips.setdefault(eid, {"relpath": None, "size_bytes": None, "content_type": None})
+                entry["thumbnail_relpath"] = rel
+                entry["thumbnail_bytes"] = target.stat().st_size
+
+    ev_dir = out_dir / "evidence_clips"
+    if ev_dir.is_dir():
+        for mp4 in sorted(ev_dir.glob("*.mp4")):
+            rel = f"evidence_clips/{mp4.name}"
+            eid = mp4.stem
+            if eid in uploaded_evidence:
+                continue
+            target = _safe_subdir_file(out_dir, "evidence_clips", rel, ".mp4")
+            if target is not None:
+                storage.upload(target, f"{prefix}/{rel}", "video/mp4", callback=lease.check)
+                uploaded_evidence[eid] = {
+                    "relpath": rel,
+                    "size_bytes": target.stat().st_size,
+                    "content_type": "video/mp4",
+                }
+
     doc["_error_clips"] = uploaded_clips
+    if uploaded_evidence:
+        doc["_evidence_clips"] = uploaded_evidence
+    if uploaded_tracking:
+        doc["_tracking_files"] = uploaded_tracking
     return prefix, doc
 
 
@@ -282,7 +420,13 @@ def process(job: dict) -> None:
     try:
         rc, lines, progress = _run_pipeline(job, work, lease)
         out_dir = work / "out"
-        required = ("session.json", "report.html", "session_report.md")
+        job_type = _resolve_job_type(job)
+        if job_type == "chart_attach":
+            required = ("session.json", "error_clips_qa.json")
+        elif job_type == "gpu_track":
+            required = ("session.json",)
+        else:
+            required = ("session.json", "report.html", "session_report.md")
         if rc != 0 or not all((out_dir / name).is_file() for name in required):
             final = finish(
                 status="failed", phase="failed", progress=progress.pct,
@@ -311,6 +455,11 @@ def process(job: dict) -> None:
             final = finish(status=state, phase=state, progress=lease.progress.pct,
                            error="Cancelled." if state == "cancelled" else "Job exceeded JOB_TIMEOUT_S.",
                            error_code=reason, log_tail=_tail(lease.lines))
+    except InvalidJob as e:
+        log.error("job %s rejected before pipeline start: %s", job_id, e)
+        final = finish(status="failed", phase="failed", progress=lease.progress.pct,
+                       error=str(e)[:1000], error_code="missing_manifest",
+                       log_tail=_tail(lease.lines))
     except Exception:
         log.exception("job %s crashed", job_id)
         final = finish(status="failed", phase="failed", progress=lease.progress.pct,
@@ -323,7 +472,13 @@ def process(job: dict) -> None:
 
     if final:
         # A cleanup failure must never turn a successful report into a failed job.
-        if settings().delete_source_after_analysis:
+        opts_dict = job.get("options") if isinstance(job.get("options"), dict) else {}
+        retain_source = bool(
+            job.get("retain_source_after_job")
+            or opts_dict.get("retain_source_after_job")
+            or settings().retain_source_after_analysis
+        )
+        if settings().delete_source_after_analysis and not retain_source:
             try:
                 if job.get("multipart_id"):
                     storage.abort_multipart(job["video_key"], job["multipart_id"])
@@ -354,7 +509,7 @@ def _slot(worker_id: str) -> None:
     s = settings()
     while not _shutdown.is_set():
         try:
-            job = jobs.claim(worker_id)
+            job = jobs.claim(worker_id, worker_kind=s.worker_kind)
         except Exception:
             log.exception("claim failed")
             _shutdown.wait(s.poll_interval_s * 3)
@@ -420,19 +575,25 @@ def main() -> int:
     )
     s = settings()
     worker_id = f"{s.worker_id}-{uuid.uuid4().hex[:6]}"
-    if not s.openrouter_api_key:
-        log.error("OPENROUTER_API_KEY is not set; every job would fail. Refusing to start.")
-        return 2
-
-    if s.require_provider_budget:
-        try:
-            billing.verify_provider_budget()
-        except Exception as e:
-            log.error("Provider budget verification failed (%s); configure a capped OpenRouter key", type(e).__name__)
+    needs_vlm = s.enable_vlm and s.worker_kind == "cpu"
+    if needs_vlm:
+        if not s.openrouter_api_key:
+            log.error("OPENROUTER_API_KEY is not set; every job would fail. Refusing to start.")
             return 2
+
+        if s.require_provider_budget:
+            try:
+                billing.verify_provider_budget()
+            except Exception as e:
+                log.error("Provider budget verification failed (%s); configure a capped OpenRouter key", type(e).__name__)
+                return 2
+    else:
+        log.info("worker_kind=%s enable_vlm=%s: skipping OpenRouter API key & budget check",
+                 s.worker_kind, s.enable_vlm)
     Path(s.work_dir).mkdir(parents=True, exist_ok=True)
     db.bootstrap()
-    log.info("model backend: %s; default model: %s", s.openrouter_url, s.default_model)
+    if needs_vlm:
+        log.info("model backend: %s; default model: %s", s.openrouter_url, s.default_model)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: _shutdown.set())

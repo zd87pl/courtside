@@ -15,16 +15,21 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+from pydantic import ValidationError
 
 from . import config
 from .clips import (
@@ -33,6 +38,8 @@ from .clips import (
     compute_window, resolve_source_video, session_crop_box, session_duration,
 )
 from .fetch import gdrive_id, is_url, video_slug, ytdlp_available
+from .report_html import collect_tenniserror_rows, is_tenniserror_session, tenniserror_download_allowed
+from .tenniserror_schema import CLIP_FLAG_REASONS, ClipQARecord
 from .webui import render_dashboard, render_run_page, render_session
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
@@ -119,6 +126,209 @@ def safe_child(base: Path, rel: str) -> Path | None:
     if target == base_r or base_r in target.parents:
         return target
     return None
+
+
+def _safe_media_child(base: Path, subdir: str, filename: str, *, suffix: str) -> Path | None:
+    """Strictly resolve a single flat filename inside base/subdir with matching suffix."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        return None
+    if not filename.lower().endswith(suffix.lower()):
+        return None
+    stem = filename[: -len(suffix)]
+    if not stem or stem in (".", ".."):
+        return None
+    sub_dir = (base / subdir).resolve()
+    target = safe_child(sub_dir, filename)
+    if target is None or target.parent != sub_dir:
+        return None
+    return target if target.is_file() else None
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    """Atomically write JSON to path via sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _update_qa_files(ref: SessionRef, error_id: str, payload: dict) -> dict:
+    """Validate and atomically persist a ClipQARecord update to error_clips_qa.json & session.json.
+
+    Never modifies expected_error_count. Raises ValueError (400) or LookupError (404).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("JSON object expected.")
+    if payload.get("substituted") is True:
+        raise ValueError("substituted=True is forbidden by TennisError anti-substitution invariant.")
+
+    rows, summary = collect_tenniserror_rows(ref.dir, ref.doc)
+    row = next((r for r in rows if r["error_id"] == error_id), None)
+    if row is None:
+        raise LookupError(f"Unknown error id: {error_id}")
+
+    status = payload.get("status")
+    if status is None:
+        raise ValueError("Field 'status' is required.")
+    reasons_raw = payload.get("reasons", [])
+    if reasons_raw is None:
+        reasons_raw = []
+    if not isinstance(reasons_raw, list):
+        raise ValueError("Field 'reasons' must be a list of ClipFlagReason strings.")
+    notes = str(payload.get("notes") or "")
+    reviewed_by = payload.get("reviewed_by")
+    if reviewed_by is not None:
+        reviewed_by = str(reviewed_by).strip() or None
+
+    # Validate reason codes strictly before Pydantic model validation
+    bad_reasons = [str(r) for r in reasons_raw if str(r) not in CLIP_FLAG_REASONS]
+    if bad_reasons:
+        raise ValueError(f"Invalid flag reason(s): {', '.join(bad_reasons)}")
+    reasons = [str(r) for r in reasons_raw]
+
+    if status == "flagged" and not reasons:
+        raise ValueError("Flagged clips require at least one ClipFlagReason.")
+
+    if status == "attached":
+        # Structural check: cannot mark attached without an actual clip file present on disk
+        clip_path = row.get("clip_path")
+        if clip_path is None:
+            clip_path = _safe_media_child(ref.dir, "error_clips", f"{error_id}.mp4", suffix=".mp4")
+        if clip_path is None or not Path(clip_path).is_file():
+            raise ValueError(
+                f"Cannot mark '{error_id}' as attached without an existing clip file."
+            )
+
+    existing_auto = (row.get("qa") or {}).get("automated_checks") or {}
+    now_dt = datetime.now(timezone.utc)
+    try:
+        qa_record = ClipQARecord(
+            status=status,
+            reasons=reasons,
+            notes=notes,
+            automated_checks=existing_auto if isinstance(existing_auto, dict) else {},
+            reviewed_by=reviewed_by,
+            reviewed_at=now_dt,
+            substituted=False,
+        )
+    except ValidationError as e:
+        raise ValueError(str(e)) from e
+
+    qa_dict = qa_record.model_dump(mode="json")
+
+    # Capture immutable expected_error_count before updating anything
+    manifest = ref.doc.get("tenniserror_manifest") if isinstance(ref.doc.get("tenniserror_manifest"), dict) else None
+    orig_expected = manifest.get("expected_error_count") if manifest else summary["expected_error_count"]
+
+    # Load or initialize error_clips_qa.json preserving existing structure & unrelated fields
+    qa_path = ref.dir / "error_clips_qa.json"
+    qa_doc: dict | list
+    if qa_path.is_file():
+        try:
+            qa_doc = json.loads(qa_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            qa_doc = {}
+    elif isinstance(ref.doc.get("error_clips_qa"), (dict, list)):
+        qa_doc = json.loads(json.dumps(ref.doc["error_clips_qa"]))
+    else:
+        qa_doc = {
+            "schema_version": "tenniserror.v1",
+            "match_id": summary.get("match_id"),
+            "expected_error_count": orig_expected,
+            "entries": [],
+        }
+
+    def _apply_to_entry(entry: dict) -> None:
+        entry["qa"] = qa_dict
+        entry["qa_status"] = qa_dict["status"]
+        entry["qa_reasons"] = qa_dict["reasons"]
+        entry["qa_notes"] = qa_dict["notes"]
+        entry["substituted"] = False
+
+    updated = False
+    if isinstance(qa_doc, list):
+        for entry in qa_doc:
+            if isinstance(entry, dict) and str(entry.get("error_id")) == error_id:
+                _apply_to_entry(entry)
+                updated = True
+                break
+        if not updated:
+            new_entry = {"error_id": error_id}
+            _apply_to_entry(new_entry)
+            qa_doc.append(new_entry)
+    elif isinstance(qa_doc, dict):
+        seq = None
+        for key in ("entries", "records", "rows", "items"):
+            if isinstance(qa_doc.get(key), list):
+                seq = qa_doc[key]
+                break
+        if seq is not None:
+            for entry in seq:
+                if isinstance(entry, dict) and str(entry.get("error_id")) == error_id:
+                    _apply_to_entry(entry)
+                    updated = True
+                    break
+            if not updated:
+                new_entry = {"error_id": error_id}
+                _apply_to_entry(new_entry)
+                seq.append(new_entry)
+        else:
+            existing = qa_doc.get(error_id)
+            if isinstance(existing, dict):
+                _apply_to_entry(existing)
+            else:
+                qa_doc[error_id] = qa_dict
+        if "expected_error_count" in qa_doc:
+            qa_doc["expected_error_count"] = orig_expected
+
+    # Recompute QA summary counts without ever altering expected_error_count
+    counts = {"attached": 0, "needs_review": 0, "flagged": 0, "pending": 0}
+    for r in rows:
+        st = qa_dict["status"] if r["error_id"] == error_id else (r.get("qa") or {}).get("status", "pending")
+        counts[st] = counts.get(st, 0) + 1
+    qa_summary = {
+        "expected_error_count": orig_expected,
+        "total_rows": len(rows),
+        "counts": counts,
+    }
+    if isinstance(qa_doc, dict) and "summary" in qa_doc:
+        qa_doc["summary"] = qa_summary
+    elif isinstance(qa_doc, dict) and "qa_summary" in qa_doc:
+        qa_doc["qa_summary"] = qa_summary
+
+    _atomic_write_json(qa_path, qa_doc)
+
+    # Atomically update session.json while preserving expected_error_count
+    session_path = ref.dir / "session.json"
+    session_doc = json.loads(session_path.read_text(encoding="utf-8"))
+    if isinstance(session_doc, dict):
+        session_doc["error_clips_qa"] = qa_doc
+        if isinstance(session_doc.get("tenniserror_rows"), list):
+            for entry in session_doc["tenniserror_rows"]:
+                if isinstance(entry, dict) and str(entry.get("error_id")) == error_id:
+                    _apply_to_entry(entry)
+                    break
+        if isinstance(session_doc.get("tenniserror_manifest"), dict) and orig_expected is not None:
+            session_doc["tenniserror_manifest"]["expected_error_count"] = orig_expected
+        _atomic_write_json(session_path, session_doc)
+
+    return {
+        "ok": True,
+        "error_id": error_id,
+        "qa": qa_dict,
+        "qa_summary": qa_summary,
+        "expected_error_count": orig_expected,
+    }
 
 
 # ---------------- run manager ----------------
@@ -615,6 +825,10 @@ def make_handler(state: AppState):
                     return self._session(parts[1], head_only=head_only)
                 if parts[0] == "frames" and len(parts) >= 3:
                     return self._frame(parts[1], "/".join(parts[2:]), head_only=head_only)
+                if parts[0] == "thumbs" and len(parts) == 3:
+                    return self._thumb(parts[1], parts[2], head_only=head_only)
+                if parts[0] == "evidence" and len(parts) == 3:
+                    return self._evidence(parts[1], parts[2], query, head_only=head_only)
                 if parts[0] == "clips" and len(parts) == 3:
                     return self._clip(parts[1], parts[2], query, head_only=head_only)
                 if parts[0] == "export" and len(parts) == 2:
@@ -630,6 +844,8 @@ def make_handler(state: AppState):
                     return self._session_errors(parts[2], head_only=head_only)
                 if parts[0] == "api" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "prewarm":
                     return self._json(state.prewarm_status(parts[2]), head_only=head_only)
+                if parts[0] == "api" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "tenniserror":
+                    return self._session_tenniserror(parts[2], head_only=head_only)
                 return self._notfound(head_only=head_only)
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -639,6 +855,8 @@ def make_handler(state: AppState):
             parts = [unquote(p) for p in url.path.split("/") if p]
             if parts[:2] == ["api", "sessions"] and len(parts) == 4 and parts[3] == "prewarm":
                 return self._prewarm(parts[2])
+            if parts[:2] == ["api", "sessions"] and len(parts) == 5 and parts[3] == "qa":
+                return self._post_qa(parts[2], parts[4])
             if url.path.startswith("/cancel/"):
                 rid = url.path[len("/cancel/"):]
                 return self._json({"cancelled": state.runs.cancel(rid)})
@@ -706,9 +924,44 @@ def make_handler(state: AppState):
                 return self._notfound(head_only=head_only)
             self._send_file(target, ctype, extra={"Cache-Control": "max-age=3600"}, head_only=head_only)
 
+        def _thumb(self, sid: str, name: str, head_only: bool = False) -> None:
+            """Serve a TennisError thumbnail still from error_clips/{error_id}.jpg safely."""
+            ref = state.sessions().get(sid)
+            if not ref:
+                return self._notfound(head_only=head_only)
+            target = _safe_media_child(ref.dir, "error_clips", name, suffix=".jpg")
+            if target is None:
+                return self._notfound(head_only=head_only)
+            self._send_file(target, "image/jpeg", extra={"Cache-Control": "max-age=3600"}, head_only=head_only)
+
+        def _evidence(self, sid: str, name: str, query: dict[str, list[str]],
+                      head_only: bool = False) -> None:
+            """Serve a marked GPU evidence clip from evidence_clips/{error_id}.mp4 with Range + download gate."""
+            ref = state.sessions().get(sid)
+            if not ref:
+                return self._notfound(head_only=head_only)
+            dl_vals = query.get("download")
+            wants_dl = bool(dl_vals and dl_vals[0] in ("1", "true"))
+            if wants_dl and not tenniserror_download_allowed(ref.doc):
+                return self._json(
+                    {"error": "clip_download_disabled",
+                     "detail": "Clip download is disabled for this session."},
+                    403,
+                    head_only=head_only,
+                )
+            target = _safe_media_child(ref.dir, "evidence_clips", name, suffix=".mp4")
+            if target is None:
+                return self._notfound(head_only=head_only)
+            extra = {"Cache-Control": "max-age=86400"}
+            if wants_dl:
+                stem = name[:-4]
+                safe_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{Path(ref.title).stem}_{stem}_evidence.mp4")
+                extra["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
+            self._send_file(target, "video/mp4", extra=extra, head_only=head_only)
+
         def _clip(self, sid: str, name: str, query: dict[str, list[str]],
                   head_only: bool = False) -> None:
-            """Serve a short error clip (lazy cut-and-cache + HTTP 206 Range)."""
+            """Serve a short error clip (pre-cut TennisError or lazy cut-and-cache + HTTP 206 Range)."""
             ref = state.sessions().get(sid)
             if not ref or not name.endswith(".mp4"):
                 return self._notfound(head_only=head_only)
@@ -717,11 +970,30 @@ def make_handler(state: AppState):
                 vals = query.get(key)
                 return vals[0] if vals else default
 
+            wants_dl = _q("download") in ("1", "true")
+            if wants_dl and not tenniserror_download_allowed(ref.doc):
+                return self._json(
+                    {"error": "clip_download_disabled",
+                     "detail": "Clip download is disabled for this session."},
+                    403,
+                    head_only=head_only,
+                )
+
             use_crop = _q("crop") in ("1", "true", "yes")
             crop_box = session_crop_box(ref.doc) if use_crop else None
             dur = session_duration(ref.doc)
             source = state.source_video_for(ref)
             stem = name[:-4]
+
+            # Direct serve of pre-cut full-quality TennisError clips when present
+            if stem != "window" and _q("mode") != "rally" and is_tenniserror_session(ref.doc):
+                precut = _safe_media_child(ref.dir, "error_clips", name, suffix=".mp4")
+                if precut is not None:
+                    extra = {"Cache-Control": "max-age=86400"}
+                    if wants_dl:
+                        safe_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{Path(ref.title).stem}_{stem}.mp4")
+                        extra["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
+                    return self._send_file(precut, "video/mp4", extra=extra, head_only=head_only)
 
             try:
                 if stem == "window":
@@ -798,6 +1070,55 @@ def make_handler(state: AppState):
                 "prewarm": state.prewarm_status(sid),
                 "errors": errors,
             }, head_only=head_only)
+
+        def _session_tenniserror(self, sid: str, head_only: bool = False) -> None:
+            """Return TennisError manifest/rows/QA summary/download policy (404 if not TennisError)."""
+            ref = state.sessions(max_age_s=0).get(sid)
+            if not ref:
+                return self._notfound(head_only=head_only)
+            if not is_tenniserror_session(ref.doc):
+                return self._json({"error": "not_a_tenniserror_session"}, 404, head_only=head_only)
+            rows, summary = collect_tenniserror_rows(ref.dir, ref.doc, sid=sid)
+            public_rows = []
+            for r in rows:
+                public_rows.append({
+                    k: v for k, v in r.items()
+                    if k not in ("thumb_path", "clip_path", "evidence_path")
+                })
+            self._json({
+                "sid": sid,
+                "match_id": summary.get("match_id"),
+                "video": summary.get("video_filename"),
+                "tracked_player": summary.get("tracked_player"),
+                "expected_error_count": summary["expected_error_count"],
+                "download_allowed": summary["download_allowed"],
+                "manifest": ref.doc.get("tenniserror_manifest"),
+                "qa_summary": {
+                    "expected_error_count": summary["expected_error_count"],
+                    "total_rows": summary["total_rows"],
+                    "counts": summary["counts"],
+                },
+                "rows": public_rows,
+                "serves": summary.get("serves", []),
+            }, head_only=head_only)
+
+        def _post_qa(self, sid: str, error_id: str) -> None:
+            """Validate and persist reviewer QA decision for a TennisError row."""
+            ref = state.sessions(max_age_s=0).get(sid)
+            if not ref:
+                return self._notfound()
+            if not is_tenniserror_session(ref.doc):
+                return self._json({"error": "not_a_tenniserror_session"}, 404)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(max(length, 0), 1 << 16)) or b"{}")
+                result = _update_qa_files(ref, error_id, body)
+            except LookupError as e:
+                return self._json({"ok": False, "error": str(e)}, 404)
+            except (ValueError, json.JSONDecodeError) as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            state.invalidate()
+            return self._json(result)
 
         def _prewarm(self, sid: str) -> None:
             ref = state.sessions(max_age_s=0).get(sid)

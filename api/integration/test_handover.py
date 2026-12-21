@@ -202,7 +202,7 @@ def test_operations_are_admin_only(client, account):
     assert client.get('/v1/admin/operations', headers=headers(account)).status_code == 403
     response = client.get('/v1/admin/operations', headers={'X-Admin-Token': os.environ['ADMIN_TOKEN']})
     assert response.status_code == 200, response.text
-    assert response.json()['migrations'] == ['001', '002', '003']
+    assert response.json()['migrations'] == ['001', '002', '003', '004']
     assert 'total_slots' in response.json()['workers']
     assert client.get('/v1/admin/usage/unsettled', headers=headers(account)).status_code == 403
     assert client.get('/v1/admin/usage/unsettled', headers={'X-Admin-Token': os.environ['ADMIN_TOKEN']}).status_code == 200
@@ -260,7 +260,7 @@ def test_migration_adopts_legacy_schema_preserves_rows_and_checks_checksums(clie
                 db.bootstrap()
                 assert c.execute('SELECT name FROM accounts WHERE id = %s', (aid,)).fetchone()['name'] == 'legacy'
                 assert c.execute('SELECT owner_id FROM jobs LIMIT 1').fetchone() is None
-                assert c.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'] == 3
+                assert c.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'] == 4
                 c.execute("UPDATE schema_migrations SET checksum = 'changed' WHERE version = '002'")
                 with pytest.raises(RuntimeError, match='checksum changed'): db.bootstrap()
         finally:

@@ -29,9 +29,12 @@ from fastapi import FastAPI, Header, HTTPException, Query, Response, status, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
+from courtside.tenniserror_schema import ChartedMatchManifest, TennisError7Tap
+
 from . import __version__, auth, db, jobs, storage
 from .config import settings
-from .models import (CompleteUploadRequest, CreateAccountRequest, CreatedKey,
+from .models import (AttachManifestResponse, ClipQAReviewRequest, ClipQAReviewResponse,
+                     CompleteUploadRequest, CreateAccountRequest, CreatedKey,
                      CreateUploadRequest, CreateUploadResponse, ErrorClip,
                      ErrorClipList, ErrorClipWindow, ErrorFlag, Job, JobList,
                      JobReport, JobSummary, LogResponse, PartUrl,
@@ -40,7 +43,10 @@ from .models import (CompleteUploadRequest, CreateAccountRequest, CreatedKey,
 
 log = logging.getLogger("courtside.api")
 
-ARTIFACT_NAMES = {"report.html", "session.json", "session_report.md", "court_anchor.jpg"}
+ARTIFACT_NAMES = {
+    "report.html", "session.json", "session_report.md",
+    "court_anchor.jpg", "chart_manifest.json", "error_clips_qa.json",
+}
 
 
 @asynccontextmanager
@@ -93,7 +99,7 @@ _SEV_RANK = {"low": 1, "medium": 2, "high": 3}
 
 
 def _error_clips_index(doc: dict) -> dict[str, dict]:
-    """Authoritative map of clip_id -> {relpath, size_bytes, content_type} in S3."""
+    """Authoritative map of clip_id -> {relpath, size_bytes, content_type, ...} in S3."""
     raw = doc.get("_error_clips")
     out: dict[str, dict] = {}
     if isinstance(raw, dict):
@@ -101,7 +107,59 @@ def _error_clips_index(doc: dict) -> dict[str, dict]:
             if not isinstance(cid, str) or not isinstance(meta, dict):
                 continue
             rel = meta.get("relpath")
-            if (isinstance(rel, str) and rel.startswith("error_clips/")
+            thumb_rel = meta.get("thumbnail_relpath")
+            valid_mp4 = (isinstance(rel, str) and rel.startswith("error_clips/")
+                         and rel.endswith(".mp4") and ".." not in rel)
+            valid_thumb = (isinstance(thumb_rel, str) and thumb_rel.startswith("error_clips/")
+                           and thumb_rel.endswith(".jpg") and ".." not in thumb_rel)
+            if valid_mp4 or valid_thumb:
+                entry = {
+                    "relpath": rel if valid_mp4 else None,
+                    "size_bytes": meta.get("size_bytes") if valid_mp4 else None,
+                    "content_type": (meta.get("content_type") or "video/mp4") if valid_mp4 else None,
+                }
+                if valid_thumb:
+                    entry["thumbnail_relpath"] = thumb_rel
+                    entry["thumbnail_bytes"] = meta.get("thumbnail_bytes")
+                if meta.get("thumbnail_offset_s") is not None:
+                    entry["thumbnail_offset_s"] = meta.get("thumbnail_offset_s")
+                out[cid] = entry
+        return out
+    # Fallback for session docs that carry clip_relpath directly on errors[] / tenniserror_rows[]
+    for err in (doc.get("errors") or doc.get("tenniserror_rows") or doc.get("error_clips") or []):
+        if not isinstance(err, dict):
+            continue
+        cid = err.get("id") or err.get("error_id")
+        rel = err.get("clip_relpath")
+        thumb_rel = err.get("thumbnail_relpath")
+        valid_mp4 = (isinstance(rel, str) and rel.startswith("error_clips/")
+                     and rel.endswith(".mp4") and ".." not in rel)
+        valid_thumb = (isinstance(thumb_rel, str) and thumb_rel.startswith("error_clips/")
+                       and thumb_rel.endswith(".jpg") and ".." not in thumb_rel)
+        if isinstance(cid, str) and (valid_mp4 or valid_thumb):
+            entry = {
+                "relpath": rel if valid_mp4 else None,
+                "size_bytes": err.get("clip_bytes") if valid_mp4 else None,
+                "content_type": "video/mp4" if valid_mp4 else None,
+            }
+            if valid_thumb:
+                entry["thumbnail_relpath"] = thumb_rel
+            if err.get("thumbnail_offset_s") is not None:
+                entry["thumbnail_offset_s"] = err.get("thumbnail_offset_s")
+            out[cid] = entry
+    return out
+
+
+def _evidence_clips_index(doc: dict) -> dict[str, dict]:
+    """Authoritative map of clip_id -> {relpath, size_bytes, content_type} for GPU evidence MP4s."""
+    raw = doc.get("_evidence_clips")
+    out: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for cid, meta in raw.items():
+            if not isinstance(cid, str) or not isinstance(meta, dict):
+                continue
+            rel = meta.get("relpath")
+            if (isinstance(rel, str) and rel.startswith("evidence_clips/")
                     and rel.endswith(".mp4") and ".." not in rel):
                 out[cid] = {
                     "relpath": rel,
@@ -109,19 +167,34 @@ def _error_clips_index(doc: dict) -> dict[str, dict]:
                     "content_type": meta.get("content_type") or "video/mp4",
                 }
         return out
-    # Fallback for session docs that carry clip_relpath directly on errors[]
-    for err in doc.get("errors") or []:
+    for err in (doc.get("errors") or doc.get("tenniserror_rows") or doc.get("error_clips") or []):
         if not isinstance(err, dict):
             continue
-        cid, rel = err.get("id"), err.get("clip_relpath")
+        cid = err.get("id") or err.get("error_id")
+        rel = err.get("evidence_clip_relpath")
         if (isinstance(cid, str) and isinstance(rel, str)
-                and rel.startswith("error_clips/") and rel.endswith(".mp4") and ".." not in rel):
+                and rel.startswith("evidence_clips/") and rel.endswith(".mp4") and ".." not in rel):
             out[cid] = {
                 "relpath": rel,
-                "size_bytes": err.get("clip_bytes"),
+                "size_bytes": err.get("evidence_clip_bytes"),
                 "content_type": "video/mp4",
             }
     return out
+
+
+def _download_allowed(row: dict) -> bool:
+    opts = row.get("options")
+    if isinstance(opts, dict) and opts.get("allow_clip_download") is not None:
+        return bool(opts["allow_clip_download"])
+    doc = row.get("session_json") or {}
+    if isinstance(doc, dict) and doc.get("allow_clip_download") is not None:
+        return bool(doc["allow_clip_download"])
+    job_type = (row.get("job_type")
+                or (opts.get("job_type") if isinstance(opts, dict) else None)
+                or "vlm_analyze")
+    if job_type == "vlm_analyze":
+        return True
+    return bool(settings().allow_clip_download_default)
 
 
 _BAD_OUTCOMES = ("net", "out_long", "out_wide")
@@ -207,10 +280,22 @@ def _build_legacy_errors(doc: dict) -> list[dict]:
 
 
 def _session_errors(doc: dict) -> list[dict]:
-    """Return normalized error events from session_json (with legacy fallback)."""
+    """Return normalized error events from session_json (chart_attach or legacy fallback)."""
     raw = doc.get("errors")
     if isinstance(raw, list):
         return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    te_raw = doc.get("tenniserror_rows") or doc.get("error_clips")
+    if isinstance(te_raw, list):
+        out = []
+        for e in te_raw:
+            if not isinstance(e, dict):
+                continue
+            eid = e.get("id") or e.get("error_id")
+            if isinstance(eid, str) and eid:
+                item = dict(e)
+                item.setdefault("id", eid)
+                out.append(item)
+        return out
     if doc.get("clips"):
         return _build_legacy_errors(doc)
     return []
@@ -224,19 +309,25 @@ def _to_error_clip(
     ttl: int,
     include_url: bool,
     expires_at: datetime,
+    evidence_meta: dict | None = None,
+    qa_override: dict | None = None,
+    download_allowed: bool = False,
 ) -> ErrorClip:
     raw_win = err.get("default_window") if isinstance(err.get("default_window"), dict) else {}
-    t_anchor = float(err.get("t_anchor") if err.get("t_anchor") is not None else err.get("t_s") or 0.0)
-    start_s = float(raw_win.get("start_s", max(0.0, t_anchor - 3.0)))
-    end_s = float(raw_win.get("end_s", t_anchor + 3.0))
-    dur_s = float(raw_win.get("duration_s", max(0.1, end_s - start_s)))
+    t_raw = err.get("t_s") if err.get("t_s") is not None else err.get("t_contact_s")
+    t_anchor_raw = err.get("t_anchor") if err.get("t_anchor") is not None else t_raw
+    t_anchor = float(t_anchor_raw or 0.0)
+    start_s = float(raw_win.get("start_s", err.get("start_s") if err.get("start_s") is not None else max(0.0, t_anchor - 3.0)))
+    end_s = float(raw_win.get("end_s", err.get("end_s") if err.get("end_s") is not None else t_anchor + 3.0))
+    dur_s = float(raw_win.get("duration_s", err.get("duration_s") if err.get("duration_s") is not None else max(0.1, end_s - start_s)))
+    marker_off = raw_win.get("marker_offset_s", err.get("marker_offset_s"))
     window = ErrorClipWindow(
         pre_s=float(raw_win.get("pre_s", 3.0)),
         post_s=float(raw_win.get("post_s", 3.0)),
         start_s=start_s,
         end_s=end_s,
         duration_s=dur_s,
-        marker_offset_s=float(raw_win.get("marker_offset_s", max(0.0, t_anchor - start_s))),
+        marker_offset_s=float(marker_off if marker_off is not None else max(0.0, t_anchor - start_s)),
     )
     flags = [
         ErrorFlag(
@@ -250,20 +341,50 @@ def _to_error_clip(
         if isinstance(f, dict) and f.get("code")
     ]
     sev = err.get("severity") if err.get("severity") in _SEV_RANK else "low"
-    has_clip = uploaded is not None
+    has_clip = uploaded is not None and bool(uploaded.get("relpath"))
     clip_url = (
         storage.presign_get(f"{prefix}/{uploaded['relpath']}", ttl)
         if has_clip and include_url else None
     )
+    thumb_rel = (uploaded or {}).get("thumbnail_relpath") or err.get("thumbnail_relpath")
+    has_thumb = (isinstance(thumb_rel, str) and thumb_rel.startswith("error_clips/")
+                 and thumb_rel.endswith(".jpg") and ".." not in thumb_rel)
+    thumbnail_url = (
+        storage.presign_get(f"{prefix}/{thumb_rel}", ttl)
+        if has_thumb and include_url else None
+    )
+    thumbnail_offset_s = err.get("thumbnail_offset_s")
+    if thumbnail_offset_s is None and uploaded is not None:
+        thumbnail_offset_s = uploaded.get("thumbnail_offset_s")
+    has_evidence = evidence_meta is not None and bool(evidence_meta.get("relpath"))
+    evidence_clip_url = (
+        storage.presign_get(f"{prefix}/{evidence_meta['relpath']}", ttl)
+        if has_evidence and include_url else None
+    )
+    qa_src = qa_override if isinstance(qa_override, dict) else (
+        err.get("clip_qa") if isinstance(err.get("clip_qa"), dict) else (
+            err.get("qa") if isinstance(err.get("qa"), dict) else {}
+        )
+    )
+    qa_status = qa_src.get("status") or err.get("qa_status")
+    qa_reasons = qa_src.get("reasons") if qa_src.get("reasons") is not None else err.get("qa_reasons")
+    qa_notes = qa_src.get("notes") if qa_src.get("notes") is not None else err.get("qa_notes")
+    raw_taps = err.get("tenniserror_taps") or err.get("taps")
+    taps = None
+    if isinstance(raw_taps, dict):
+        try:
+            taps = TennisError7Tap.model_validate(raw_taps)
+        except Exception:
+            taps = None
     return ErrorClip(
         id=err["id"],
         clip_index=err.get("clip_index") if isinstance(err.get("clip_index"), int) else None,
         stroke_index=err.get("stroke_index") if isinstance(err.get("stroke_index"), int) else None,
-        t_s=float(err.get("t_s") or 0.0),
+        t_s=float(t_raw or 0.0),
         t_anchor=t_anchor,
-        rally_start_s=float(err.get("rally_start_s", start_s)),
-        rally_end_s=float(err.get("rally_end_s", end_s)),
-        player=str(err.get("player") or "unknown"),
+        rally_start_s=float(err.get("rally_start_s") if err.get("rally_start_s") is not None else start_s),
+        rally_end_s=float(err.get("rally_end_s") if err.get("rally_end_s") is not None else end_s),
+        player=str(err.get("player") or err.get("player_id") or "unknown"),
         stroke=str(err.get("stroke") or "unknown"),
         outcome=str(err.get("outcome") or "unknown"),
         received=str(err.get("received") or "unknown"),
@@ -280,7 +401,15 @@ def _to_error_clip(
         content_type=uploaded.get("content_type") if has_clip else None,
         size_bytes=uploaded.get("size_bytes") if has_clip else None,
         clip_url=clip_url,
-        expires_at=expires_at if clip_url else None,
+        expires_at=expires_at if (clip_url or thumbnail_url or evidence_clip_url) else None,
+        thumbnail_url=thumbnail_url,
+        thumbnail_offset_s=float(thumbnail_offset_s) if isinstance(thumbnail_offset_s, (int, float)) else None,
+        evidence_clip_url=evidence_clip_url,
+        qa_status=qa_status if qa_status in ("pending", "attached", "needs_review", "flagged") else None,
+        qa_reasons=[str(r) for r in (qa_reasons or []) if isinstance(r, str)],
+        qa_notes=str(qa_notes) if qa_notes is not None else None,
+        download_allowed=download_allowed,
+        tenniserror_taps=taps,
     )
 
 
@@ -291,20 +420,22 @@ def _report_urls(row: dict) -> JobReport:
     ttl = settings().download_url_ttl_s
     doc = row.get("session_json") or {}
     artifacts = doc.get("_artifacts", [])
+    clip_count = sum(1 for v in _error_clips_index(doc).values() if v.get("relpath"))
     return JobReport(
         report_html_url=storage.presign_get(f"{prefix}/report.html", ttl),
         session_json_url=storage.presign_get(f"{prefix}/session.json", ttl),
         report_markdown_url=storage.presign_get(f"{prefix}/session_report.md", ttl),
         court_anchor_url=(storage.presign_get(f"{prefix}/court_anchor.jpg", ttl)
                           if "court_anchor.jpg" in artifacts else None),
-        error_clips_count=len(_error_clips_index(doc)),
+        error_clips_count=clip_count,
     )
 
 
 def _summary(row: dict) -> JobSummary:
     doc = row.get("session_json") or {}
     facts = doc.get("facts") or {}
-    clip_count = len(_error_clips_index(doc)) if row.get("status") == "succeeded" else None
+    clip_count = (sum(1 for v in _error_clips_index(doc).values() if v.get("relpath"))
+                  if row.get("status") == "succeeded" else None)
     return JobSummary(
         video_duration_s=row.get("video_duration_s"),
         clips_total=row.get("clips_total"),
@@ -382,6 +513,13 @@ def create_upload(body: CreateUploadRequest,
     """
     s = settings()
     if body.size_bytes and body.size_bytes > s.max_upload_bytes:
+        if body.full_quality or body.job_type in ("chart_attach", "gpu_track"):
+            raise HTTPException(
+                413,
+                f"Video exceeds the {s.max_upload_bytes} byte limit. "
+                "Use multipart upload or raise MAX_UPLOAD_BYTES; do not downscale "
+                "full-quality TennisError source footage.",
+            )
         raise HTTPException(413,
                             f"Video exceeds the {s.max_upload_bytes} byte limit. "
                             "Downscale to 720p before uploading; the pipeline samples "
@@ -509,12 +647,24 @@ def start_job(job_id: str, body: StartJobRequest,
 
     jobs.mark_uploaded(_uuid(job_id), principal.account_id, meta["size"])
     options = body.options.model_dump(mode="json")
-    options["model"] = body.options.model or settings().default_model
-    allowed = settings().allowed_models or (settings().default_model,)
-    if options["model"] not in allowed:
-        raise HTTPException(422, "Model is not in the operator's ALLOWED_MODELS.")
-    if (options["pose"] or options["heatmap"]) and not settings().enable_pose:
-        raise HTTPException(422, "Pose is disabled; the operator must enable a pose-capable image.")
+    job_type = options.get("job_type") or "vlm_analyze"
+    if job_type == "gpu_track" and not settings().enable_gpu_tracking:
+        raise HTTPException(422, "GPU tracking is disabled; the operator must enable ENABLE_GPU_TRACKING.")
+    if job_type == "vlm_analyze":
+        options["model"] = body.options.model or settings().default_model
+        allowed = settings().allowed_models or (settings().default_model,)
+        if options["model"] not in allowed:
+            raise HTTPException(422, "Model is not in the operator's ALLOWED_MODELS.")
+        if (options["pose"] or options["heatmap"]) and not settings().enable_pose:
+            raise HTTPException(422, "Pose is disabled; the operator must enable a pose-capable image.")
+    else:
+        options["model"] = None
+        if options.get("allow_clip_download") is None:
+            options["allow_clip_download"] = settings().allow_clip_download_default
+        if not options.get("manifest_key"):
+            existing_opts = row.get("options") if isinstance(row.get("options"), dict) else {}
+            if existing_opts.get("manifest_key"):
+                options["manifest_key"] = existing_opts["manifest_key"]
     try:
         row = jobs.enqueue(_uuid(job_id), principal.account_id,
                            options, body.webhook_url)
@@ -628,6 +778,9 @@ def list_error_clips(
     doc = row.get("session_json") or {}
     prefix = row["report_prefix"]
     uploaded = _error_clips_index(doc)
+    evidence_idx = _evidence_clips_index(doc)
+    qa_map = doc.get("_clip_qa") if isinstance(doc.get("_clip_qa"), dict) else {}
+    allow_dl = _download_allowed(row)
     raw_errors = _session_errors(doc)
 
     ttl = settings().download_url_ttl_s
@@ -639,7 +792,8 @@ def list_error_clips(
     items: list[ErrorClip] = []
     for err in raw_errors:
         clip_meta = uploaded.get(err["id"])
-        if has_clip is not None and (clip_meta is not None) != has_clip:
+        has_mp4 = clip_meta is not None and bool(clip_meta.get("relpath"))
+        if has_clip is not None and has_mp4 != has_clip:
             continue
         sev = err.get("severity") if err.get("severity") in _SEV_RANK else "low"
         if min_rank and _SEV_RANK[sev] < min_rank:
@@ -659,13 +813,16 @@ def list_error_clips(
         items.append(_to_error_clip(
             err, prefix=prefix, uploaded=clip_meta, ttl=ttl,
             include_url=include_urls, expires_at=expires_at,
+            evidence_meta=evidence_idx.get(err["id"]),
+            qa_override=qa_map.get(err["id"]),
+            download_allowed=allow_dl,
         ))
 
     return ErrorClipList(
         job_id=str(row["id"]),
         video_duration_s=row.get("video_duration_s") or doc.get("video_duration_s"),
         total_errors=len(raw_errors),
-        clips_available=len(uploaded),
+        clips_available=sum(1 for v in uploaded.values() if v.get("relpath")),
         clips=items,
     )
 
@@ -686,14 +843,182 @@ def get_error_clip(
     if row["status"] != "succeeded" or not row.get("report_prefix"):
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"No clips: this job is {row['status']}.")
+    if download and not _download_allowed(row):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Clip downloads are disabled for this job (report-only playback).",
+        )
     uploaded = _error_clips_index(row.get("session_json") or {})
     meta = uploaded.get(clip_id)
-    if meta is None:
+    if meta is None or not meta.get("relpath"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such error clip.")
     filename = f"{clip_id}.mp4" if download else None
     return RedirectResponse(
         storage.presign_get(f"{row['report_prefix']}/{meta['relpath']}", filename=filename),
         status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    )
+
+
+@app.get("/v1/jobs/{job_id}/clips/{clip_id}/thumbnail", tags=["clips"],
+         summary="Redirect to one signed contact thumbnail JPEG", response_class=RedirectResponse)
+def get_error_clip_thumbnail(
+    job_id: str,
+    clip_id: str,
+    principal: auth.Principal = auth.AccountDep,
+) -> RedirectResponse:
+    """Stable route for a clip's contact thumbnail JPEG; 307s to a short-lived signed URL."""
+    row = _load(job_id, principal)
+    if row["status"] != "succeeded" or not row.get("report_prefix"):
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"No thumbnails: this job is {row['status']}.")
+    doc = row.get("session_json") or {}
+    uploaded = _error_clips_index(doc)
+    meta = uploaded.get(clip_id) or {}
+    thumb_rel = meta.get("thumbnail_relpath")
+    if not thumb_rel:
+        for err in _session_errors(doc):
+            if err.get("id") == clip_id:
+                cand = err.get("thumbnail_relpath")
+                if (isinstance(cand, str) and cand.startswith("error_clips/")
+                        and cand.endswith(".jpg") and ".." not in cand):
+                    thumb_rel = cand
+                break
+    if not thumb_rel:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such clip thumbnail.")
+    return RedirectResponse(
+        storage.presign_get(f"{row['report_prefix']}/{thumb_rel}"),
+        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    )
+
+
+@app.get("/v1/jobs/{job_id}/clips/{clip_id}/evidence", tags=["clips"],
+         summary="Redirect to one signed marked GPU evidence clip", response_class=RedirectResponse)
+def get_error_clip_evidence(
+    job_id: str,
+    clip_id: str,
+    principal: auth.Principal = auth.AccountDep,
+    download: bool = Query(default=False, description="Force Content-Disposition: attachment."),
+) -> RedirectResponse:
+    """Stable route for a marked GPU evidence MP4 clip; gates ?download=1 behind allow_clip_download."""
+    row = _load(job_id, principal)
+    if row["status"] != "succeeded" or not row.get("report_prefix"):
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"No evidence clips: this job is {row['status']}.")
+    if download and not _download_allowed(row):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Clip downloads are disabled for this job (report-only playback).",
+        )
+    evidence_idx = _evidence_clips_index(row.get("session_json") or {})
+    meta = evidence_idx.get(clip_id)
+    if meta is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such evidence clip.")
+    filename = f"{clip_id}_evidence.mp4" if download else None
+    return RedirectResponse(
+        storage.presign_get(f"{row['report_prefix']}/{meta['relpath']}", filename=filename),
+        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    )
+
+
+@app.post("/v1/jobs/{job_id}/clips/{clip_id}/qa", response_model=ClipQAReviewResponse,
+          tags=["clips"], summary="Record a QA review for one clip without altering error counts")
+def review_error_clip_qa(
+    job_id: str,
+    clip_id: str,
+    body: ClipQAReviewRequest,
+    principal: auth.Principal = auth.AccountDep,
+) -> ClipQAReviewResponse:
+    """Update QA status, structured flag reasons, and notes for one error clip.
+
+    Substitution is structurally forbidden (`substituted` is always `false`), and
+    recording a review never changes the job's charted error count.
+    """
+    row = _load(job_id, principal)
+    doc = row.get("session_json") or {}
+    known_ids = {e["id"] for e in _session_errors(doc)}
+    if known_ids and clip_id not in known_ids:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such error clip.")
+    if ".." in clip_id or "/" in clip_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such error clip.")
+    try:
+        review = jobs.record_clip_qa_review(
+            _uuid(job_id),
+            principal.account_id,
+            clip_id,
+            status=body.status,
+            reasons=list(body.reasons),
+            notes=body.notes,
+            reviewed_by=body.reviewed_by or principal.owner_id,
+        )
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such job.") from None
+    return ClipQAReviewResponse(
+        id=str(review["id"]),
+        job_id=str(review["job_id"]),
+        clip_id=review["clip_id"],
+        status=review["status"],
+        reasons=list(review.get("reasons") or []),
+        notes=str(review.get("notes") or ""),
+        reviewed_by=review.get("reviewed_by"),
+        reviewed_at=review["reviewed_at"],
+        substituted=False,
+    )
+
+
+@app.post("/v1/jobs/{job_id}/manifest", response_model=AttachManifestResponse,
+          tags=["jobs"], summary="Attach an external ChartedMatchManifest JSON to a job")
+def attach_manifest(
+    job_id: str,
+    body: ChartedMatchManifest,
+    principal: auth.Principal = auth.AccountDep,
+) -> AttachManifestResponse:
+    """Validate and store a TennisError ChartedMatchManifest JSON before starting the job.
+
+    Enforces `len(errors) == expected_error_count` and unique `error_id` values
+    without dropping, merging, or modifying any charted rows.
+    """
+    row = _load(job_id, principal)
+    if row["status"] != "awaiting_upload":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Cannot attach manifest while job is {row['status']}.",
+        )
+    if len(body.errors) != body.expected_error_count:
+        raise HTTPException(
+            422,
+            f"Manifest error count mismatch: expected {body.expected_error_count}, got {len(body.errors)}.",
+        )
+    seen_ids: set[str] = set()
+    dupes: list[str] = []
+    for err in body.errors:
+        if err.error_id in seen_ids:
+            dupes.append(err.error_id)
+        seen_ids.add(err.error_id)
+    if dupes:
+        raise HTTPException(
+            422,
+            f"Duplicate error_id values in manifest: {sorted(set(dupes))}",
+        )
+    key = f"manifests/{principal.account_id}/{row['id']}/chart_manifest.json"
+    payload = body.model_dump_json(indent=2).encode("utf-8")
+    storage.client().put_object(
+        Bucket=storage.bucket(),
+        Key=key,
+        Body=payload,
+        ContentType="application/json",
+    )
+    opts = dict(row.get("options") or {})
+    opts["manifest_key"] = key
+    if "tracked_player" not in opts:
+        opts["tracked_player"] = body.tracked_player.model_dump(mode="json")
+    jobs.update_options(_uuid(job_id), principal.account_id, opts)
+    return AttachManifestResponse(
+        job_id=str(row["id"]),
+        manifest_key=key,
+        match_id=body.match_id,
+        expected_error_count=body.expected_error_count,
+        errors_count=len(body.errors),
+        serves_count=len(body.serves),
     )
 
 
