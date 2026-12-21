@@ -81,14 +81,26 @@ class Settings:
 
     # --- worker ---
     worker_id: str = ""
+    worker_kind: str = "cpu"
     worker_concurrency: int = 1
     work_dir: str = "/data/work"
     poll_interval_s: float = 3.0
     # Best-effort source deletion after terminal worker results. Bucket lifecycle
     # is still required for abandoned uploads; reports also contain footage.
     delete_source_after_analysis: bool = True
+    retain_source_after_analysis: bool = False
     heartbeat_s: float = 15.0
     stale_after_s: int = 120                   # no heartbeat -> reclaim the job
+
+    # --- tenniserror ---
+    enable_gpu_tracking: bool = False
+    enable_vlm: bool = True
+    allow_clip_download_default: bool = False
+    clip_crf: int = 18
+    clip_pre_shot_s: float = 2.0
+    clip_post_result_s: float = 1.5
+    clip_flight_fallback_s: float = 1.8
+    acceptance_gate_match_id: str | None = None
 
     # --- webhooks ---
     webhook_secret: str = ""
@@ -136,12 +148,22 @@ def settings() -> Settings:
         require_provider_budget=_bool("REQUIRE_PROVIDER_BUDGET", True),
         report_retention_days=max(0, _int("REPORT_RETENTION_DAYS", 0)),
         worker_id=_env("WORKER_ID", _env("FLY_MACHINE_ID", "worker-local")),
+        worker_kind=_env("WORKER_KIND", "cpu").lower(),
         worker_concurrency=max(1, _int("WORKER_CONCURRENCY", 1)),
         work_dir=_env("WORK_DIR", "/data/work"),
         poll_interval_s=_float("POLL_INTERVAL_S", 3.0),
         delete_source_after_analysis=_bool("DELETE_SOURCE_AFTER_ANALYSIS", True),
+        retain_source_after_analysis=_bool("RETAIN_SOURCE_AFTER_ANALYSIS", False),
         heartbeat_s=_float("HEARTBEAT_S", 15.0),
         stale_after_s=_int("STALE_AFTER_S", 120),
+        enable_gpu_tracking=_bool("ENABLE_GPU_TRACKING", False),
+        enable_vlm=_bool("ENABLE_VLM", True),
+        allow_clip_download_default=_bool("ALLOW_CLIP_DOWNLOAD_DEFAULT", False),
+        clip_crf=_int("CLIP_CRF", 18),
+        clip_pre_shot_s=_float("CLIP_PRE_SHOT_S", 2.0),
+        clip_post_result_s=_float("CLIP_POST_RESULT_S", 1.5),
+        clip_flight_fallback_s=_float("CLIP_FLIGHT_FALLBACK_S", 1.8),
+        acceptance_gate_match_id=_env("ACCEPTANCE_GATE_MATCH_ID") or None,
         webhook_secret=_env("WEBHOOK_SECRET"),
         webhook_allowed_hosts=tuple(h.strip().lower() for h in
                                     _env("WEBHOOK_ALLOWED_HOSTS").split(",") if h.strip()),

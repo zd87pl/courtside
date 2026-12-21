@@ -22,6 +22,14 @@ server = ["openai>=1.40"]
 youtube = ["yt-dlp>=2024.10.0"]
 # biomechanics overlays: YOLO pose (torch; uses MPS on Apple Silicon, CPU elsewhere)
 pose = ["ultralytics>=8.3"]
+# GPU tracking pipeline (Job 2 / SOW §10): ball tracking, court geometry, player ID, evidence overlays
+tracking = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "ultralytics>=8.3",
+    "onnxruntime>=1.19",
+    "scipy>=1.12",
+]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

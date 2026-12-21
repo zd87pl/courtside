@@ -33,8 +33,13 @@ _COLUMNS = """
     video_duration_s, clips_total, clips_done, report_prefix, session_json,
     log_tail, attempts, max_attempts, worker_id, cancel_requested, created_at,
     queued_at, started_at, finished_at, heartbeat_at, expires_at, owner_id,
-    request_hash, requested_bytes, upload_multipart, deletion_requested_at, deleted_at, checkpoint_key
+    request_hash, requested_bytes, upload_multipart, deletion_requested_at, deleted_at,
+    checkpoint_key, job_type, worker_kind, retain_source_after_job
 """
+
+
+def worker_kind_for_job_type(job_type: str | None) -> str:
+    return "gpu" if (job_type or "vlm_analyze") == "gpu_track" else "cpu"
 
 
 def _now() -> datetime:
@@ -150,12 +155,17 @@ def enqueue(job_id: uuid.UUID, account_id: uuid.UUID, options: dict,
             raise AdmissionError(402, "Monthly spend plus unresolved reservations reached the account cap.")
         if usage["active"] >= settings().max_concurrent_jobs_per_account:
             raise AdmissionError(429, "Too many analyses in flight for this account.")
+        job_type = str(options.get("job_type") or "vlm_analyze")
+        worker_kind = worker_kind_for_job_type(job_type)
+        retain_source = bool(options.get("retain_source_after_job", False))
         return c.execute(
             f"""UPDATE jobs SET status = 'queued', queued_at = %s,
-                    options = %s, webhook_url = %s, phase = 'queued', progress = 4
+                    options = %s, webhook_url = %s, phase = 'queued', progress = 4,
+                    job_type = %s, worker_kind = %s, retain_source_after_job = %s
                 WHERE id = %s AND account_id = %s AND status = 'awaiting_upload'
                 RETURNING {_COLUMNS}""",
-            (_now(), Jsonb(options), webhook_url, job_id, account_id),
+            (_now(), Jsonb(options), webhook_url, job_type, worker_kind, retain_source,
+             job_id, account_id),
         ).fetchone()
 
 
@@ -179,8 +189,8 @@ def request_cancel(job_id: uuid.UUID, account_id: uuid.UUID) -> dict | None:
 
 # ------------------------------------------------------------------- worker
 
-def claim(worker_id: str) -> dict | None:
-    """Atomically take one queued job. SKIP LOCKED makes N workers safe."""
+def claim(worker_id: str, worker_kind: str = "cpu") -> dict | None:
+    """Atomically take one queued job for this worker_kind. SKIP LOCKED makes N workers safe."""
     with db.conn() as c:
         return c.execute(
             f"""
@@ -189,13 +199,13 @@ def claim(worker_id: str) -> dict | None:
                             phase = 'queued', progress = 4, error = NULL, error_code = NULL
              WHERE id = (
                    SELECT id FROM jobs
-                    WHERE status = 'queued' AND cancel_requested = false
+                    WHERE status = 'queued' AND cancel_requested = false AND worker_kind = %s
                     ORDER BY queued_at
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1)
             RETURNING {_COLUMNS}
             """,
-            (worker_id, _now(), _now()),
+            (worker_id, _now(), _now(), worker_kind),
         ).fetchone()
 
 
@@ -311,3 +321,83 @@ def running_count(account_id: uuid.UUID) -> int:
             (account_id,),
         ).fetchone()
     return int(row["n"])
+
+
+# --------------------------------------------------------------- tenniserror
+
+def update_options(job_id: uuid.UUID, account_id: uuid.UUID, options: dict) -> dict | None:
+    """Persist updated options JSON (e.g. manifest_key attached before start)."""
+    with db.conn() as c:
+        return c.execute(
+            f"""UPDATE jobs SET options = %s
+                WHERE id = %s AND account_id = %s AND status = 'awaiting_upload'
+                RETURNING {_COLUMNS}""",
+            (Jsonb(options), job_id, account_id),
+        ).fetchone()
+
+
+def record_clip_qa_review(
+    job_id: uuid.UUID,
+    account_id: uuid.UUID,
+    clip_id: str,
+    *,
+    status: str,
+    reasons: list[str],
+    notes: str = "",
+    reviewed_by: str | None = None,
+) -> dict:
+    """Append an immutable-substitution QA review row and patch job session_json QA state.
+
+    Never alters error counts or deletes/substitutes any error row.
+    """
+    reviewed_at = _now()
+    with db.conn() as c, c.transaction():
+        job_row = c.execute(
+            "SELECT id, session_json FROM jobs WHERE id = %s AND account_id = %s FOR UPDATE",
+            (job_id, account_id),
+        ).fetchone()
+        if job_row is None:
+            raise LookupError("No such job.")
+        review = c.execute(
+            """INSERT INTO clip_qa_reviews (job_id, clip_id, status, reasons, notes, reviewed_by, reviewed_at, substituted)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, false)
+               RETURNING id, job_id, clip_id, status, reasons, notes, reviewed_by, reviewed_at, substituted""",
+            (job_id, clip_id, status, Jsonb(reasons), notes, reviewed_by, reviewed_at),
+        ).fetchone()
+        doc = dict(job_row.get("session_json") or {})
+        qa_map = dict(doc.get("_clip_qa") or {})
+        qa_map[clip_id] = {
+            "status": status,
+            "reasons": list(reasons),
+            "notes": notes,
+            "reviewed_by": reviewed_by,
+            "reviewed_at": reviewed_at.isoformat(),
+            "substituted": False,
+        }
+        doc["_clip_qa"] = qa_map
+        # Also update matching entry in errors[] / tenniserror_rows[] / error_clips[] in-place
+        # without changing length or order.
+        for key in ("errors", "tenniserror_rows", "error_clips"):
+            for err in doc.get(key) or []:
+                if isinstance(err, dict) and (err.get("id") == clip_id or err.get("error_id") == clip_id):
+                    err["qa_status"] = status
+                    err["qa_reasons"] = list(reasons)
+                    err["qa_notes"] = notes
+                    err["qa_reviewed_by"] = reviewed_by
+                    err["qa_reviewed_at"] = reviewed_at.isoformat()
+                    err["substituted"] = False
+                    if isinstance(err.get("qa"), dict):
+                        err["qa"].update({
+                            "status": status,
+                            "reasons": list(reasons),
+                            "notes": notes,
+                            "reviewed_by": reviewed_by,
+                            "reviewed_at": reviewed_at.isoformat(),
+                            "substituted": False,
+                        })
+                    break
+        c.execute(
+            "UPDATE jobs SET session_json = %s WHERE id = %s AND account_id = %s",
+            (Jsonb(doc), job_id, account_id),
+        )
+    return review

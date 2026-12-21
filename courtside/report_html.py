@@ -354,6 +354,522 @@ def _deep_moment_html(out_dir: Path, m: dict[str, Any]) -> str:
             + body + "</div>")
 
 
+def _safe_local_file(base: Path, rel: str | Path | None) -> Path | None:
+    """Resolve a relative path safely under base; return the Path if it is a file."""
+    if not rel:
+        return None
+    try:
+        p = Path(rel)
+        if p.is_absolute():
+            target = p.resolve()
+        else:
+            target = (base / p).resolve()
+        base_r = base.resolve()
+    except OSError:
+        return None
+    if target != base_r and base_r not in target.parents:
+        return None
+    return target if target.is_file() else None
+
+
+def is_tenniserror_session(session: dict[str, Any]) -> bool:
+    """Return True if session_doc contains TennisError manifest/QA/row data."""
+    if not isinstance(session, dict):
+        return False
+    return bool(
+        session.get("tenniserror_manifest")
+        or session.get("error_clips_qa")
+        or session.get("tenniserror_rows")
+        or session.get("mode") == "chart_attach"
+    )
+
+
+def tenniserror_download_allowed(session: dict[str, Any]) -> bool:
+    """Resolve allow_clip_download policy (default False for TennisError, True for legacy VLM)."""
+    if not isinstance(session, dict):
+        return False
+    if "allow_clip_download" in session and session["allow_clip_download"] is not None:
+        return bool(session["allow_clip_download"])
+    if "download_allowed" in session and session["download_allowed"] is not None:
+        return bool(session["download_allowed"])
+    return not is_tenniserror_session(session)
+
+
+def _extract_qa_map(raw_qa: Any) -> dict[str, dict[str, Any]]:
+    """Normalize error_clips_qa (list, dict wrapper, or id-keyed map) to {error_id: entry}."""
+    qa_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_qa, list):
+        for item in raw_qa:
+            if isinstance(item, dict) and item.get("error_id") is not None:
+                qa_map[str(item["error_id"])] = item
+    elif isinstance(raw_qa, dict):
+        for key in ("entries", "records", "rows", "items", "clips"):
+            seq = raw_qa.get(key)
+            if isinstance(seq, list):
+                for item in seq:
+                    if isinstance(item, dict) and item.get("error_id") is not None:
+                        qa_map[str(item["error_id"])] = item
+                if qa_map:
+                    return qa_map
+            elif isinstance(seq, dict):
+                for eid, item in seq.items():
+                    if isinstance(item, dict):
+                        qa_map[str(eid)] = item
+                if qa_map:
+                    return qa_map
+        # id-keyed dict fallback (skip obvious summary keys)
+        _skip = {"schema_version", "match_id", "expected_error_count", "summary", "qa_summary",
+                 "generated_at", "metadata", "allow_clip_download", "download_allowed"}
+        for k, v in raw_qa.items():
+            if k not in _skip and isinstance(v, dict):
+                qa_map[str(k)] = v
+    return qa_map
+
+
+def _normalize_qa_record(entry: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract normalized {status, reasons, notes, reviewed_by, reviewed_at, substituted}."""
+    if not isinstance(entry, dict):
+        return {"status": "pending", "reasons": [], "notes": "", "reviewed_by": None, "reviewed_at": None, "substituted": False}
+    nested = entry.get("qa") if isinstance(entry.get("qa"), dict) else (
+        entry.get("clip_qa") if isinstance(entry.get("clip_qa"), dict) else None
+    )
+    src = nested if nested is not None else entry
+    status = str(src.get("status") or src.get("qa_status") or entry.get("qa_status") or "pending")
+    if status not in ("pending", "attached", "needs_review", "flagged"):
+        status = "pending"
+    reasons_raw = src.get("reasons") if src.get("reasons") is not None else entry.get("qa_reasons")
+    reasons = [str(r) for r in reasons_raw if r] if isinstance(reasons_raw, list) else []
+    notes = str(src.get("notes") if src.get("notes") is not None else (entry.get("qa_notes") or ""))
+    return {
+        "status": status,
+        "reasons": reasons,
+        "notes": notes,
+        "reviewed_by": src.get("reviewed_by"),
+        "reviewed_at": src.get("reviewed_at"),
+        "automated_checks": src.get("automated_checks") if isinstance(src.get("automated_checks"), dict) else {},
+        "substituted": False,
+    }
+
+
+def _measured_parts(mv: Any) -> tuple[Any, bool, str | None]:
+    """Return (value, uncertain, reason) for a MeasuredValue dict or raw scalar."""
+    if isinstance(mv, dict) and ("value" in mv or "uncertain" in mv or "source" in mv):
+        val = mv.get("value")
+        unc = bool(mv.get("uncertain", val is None))
+        if val is None:
+            unc = True
+        reason = mv.get("reason")
+        return val, unc, str(reason) if reason else None
+    if mv is None:
+        return None, True, None
+    return mv, False, None
+
+
+def _fmt_measured_text(mv: Any, *, kind: str = "raw") -> tuple[str, bool, str | None]:
+    """Format a MeasuredValue for display. Never coerces None/uncertain into a guessed value."""
+    val, unc, reason = _measured_parts(mv)
+    if unc or val is None:
+        return "Uncertain", True, reason
+    if kind == "bool":
+        return ("Yes" if val else "No"), False, reason
+    if kind == "ball_received":
+        return str(val).capitalize(), False, reason
+    if kind == "error_class":
+        return str(val).capitalize(), False, reason
+    if kind == "result":
+        return str(val).capitalize(), False, reason
+    return str(val), False, reason
+
+
+def collect_tenniserror_rows(
+    out_dir: Path | None,
+    session: dict[str, Any],
+    *,
+    sid: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build normalized TennisError rows + metadata summary from session_doc (and optional disk QA file)."""
+    manifest = session.get("tenniserror_manifest") if isinstance(session.get("tenniserror_manifest"), dict) else {}
+    raw_qa = session.get("error_clips_qa")
+    if raw_qa is None and out_dir is not None:
+        qa_file = out_dir / "error_clips_qa.json"
+        if qa_file.is_file():
+            try:
+                raw_qa = json.loads(qa_file.read_text())
+            except (OSError, json.JSONDecodeError):
+                raw_qa = None
+    qa_map = _extract_qa_map(raw_qa)
+
+    clips_meta_raw = session.get("error_clips")
+    clips_meta_map = _extract_qa_map(clips_meta_raw)
+
+    explicit_rows = session.get("tenniserror_rows") if isinstance(session.get("tenniserror_rows"), list) else None
+    manifest_errors = manifest.get("errors") if isinstance(manifest.get("errors"), list) else None
+
+    dl_default = tenniserror_download_allowed(session)
+
+    # Choose canonical row source while preserving exact ordering (never dedup/drop!)
+    base_rows: list[dict[str, Any]] = []
+    if explicit_rows is not None and len(explicit_rows) > 0:
+        base_rows = [r for r in explicit_rows if isinstance(r, dict)]
+    elif manifest_errors is not None and len(manifest_errors) > 0:
+        base_rows = [r for r in manifest_errors if isinstance(r, dict)]
+    elif explicit_rows is not None:
+        base_rows = []
+    elif manifest_errors is not None:
+        base_rows = []
+    elif qa_map:
+        base_rows = [{"error_id": eid, **entry} for eid, entry in qa_map.items()]
+
+    # Also build quick lookup from explicit_rows if both manifest and rows exist
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    if explicit_rows:
+        for r in explicit_rows:
+            if isinstance(r, dict) and r.get("error_id") is not None:
+                rows_by_id[str(r["error_id"])] = r
+
+    normalized: list[dict[str, Any]] = []
+    counts = {"attached": 0, "needs_review": 0, "flagged": 0, "pending": 0}
+    for idx, src in enumerate(base_rows):
+        eid = str(src.get("error_id") if src.get("error_id") is not None else f"err_{idx + 1:03d}")
+        qa_entry = qa_map.get(eid)
+        clip_meta = clips_meta_map.get(eid)
+        extra_row = rows_by_id.get(eid) if rows_by_id else None
+
+        # Merge tap source (prefer src, fallback to extra_row/qa_entry)
+        taps = src.get("taps")
+        if not isinstance(taps, dict) and isinstance(extra_row, dict):
+            taps = extra_row.get("taps") or extra_row.get("tenniserror_taps")
+        if not isinstance(taps, dict) and isinstance(qa_entry, dict):
+            taps = qa_entry.get("taps") or qa_entry.get("tenniserror_taps")
+        if not isinstance(taps, dict):
+            taps = src.get("tenniserror_taps") if isinstance(src.get("tenniserror_taps"), dict) else {}
+
+        t_val = src.get("t_contact_s")
+        if t_val is None:
+            t_val = src.get("t_s")
+        if t_val is None and isinstance(qa_entry, dict):
+            t_val = qa_entry.get("t_contact_s", qa_entry.get("t_s"))
+
+        qa = _normalize_qa_record(qa_entry if qa_entry is not None else src)
+        counts[qa["status"]] = counts.get(qa["status"], 0) + 1
+
+        # Resolve local files and URLs
+        thumb_rel = (
+            src.get("thumb_relpath")
+            or src.get("thumbnail_relpath")
+            or (qa_entry or {}).get("thumb_relpath")
+            or (qa_entry or {}).get("thumbnail_relpath")
+            or (clip_meta or {}).get("thumb_relpath")
+            or (clip_meta or {}).get("thumbnail_relpath")
+            or f"error_clips/{eid}.jpg"
+        )
+        clip_rel = (
+            src.get("clip_relpath")
+            or (qa_entry or {}).get("clip_relpath")
+            or (clip_meta or {}).get("clip_relpath")
+            or f"error_clips/{eid}.mp4"
+        )
+        evidence_rel = (
+            src.get("evidence_relpath")
+            or src.get("evidence_clip_relpath")
+            or (qa_entry or {}).get("evidence_relpath")
+            or (qa_entry or {}).get("evidence_clip_relpath")
+            or (clip_meta or {}).get("evidence_relpath")
+            or (clip_meta or {}).get("evidence_clip_relpath")
+            or f"evidence_clips/{eid}.mp4"
+        )
+
+        thumb_path = _safe_local_file(out_dir, thumb_rel) if out_dir is not None else None
+        if thumb_path is None and out_dir is not None:
+            thumb_path = _safe_local_file(out_dir, f"error_clips/{eid}.jpg")
+        clip_path = _safe_local_file(out_dir, clip_rel) if out_dir is not None else None
+        if clip_path is None and out_dir is not None:
+            clip_path = _safe_local_file(out_dir, f"error_clips/{eid}.mp4")
+        evidence_path = _safe_local_file(out_dir, evidence_rel) if out_dir is not None else None
+        if evidence_path is None and out_dir is not None:
+            evidence_path = _safe_local_file(out_dir, f"evidence_clips/{eid}.mp4")
+
+        explicit_thumb_url = (
+            src.get("thumbnail_url")
+            or (qa_entry or {}).get("thumbnail_url")
+            or (clip_meta or {}).get("thumbnail_url")
+        )
+        explicit_clip_url = (
+            src.get("clip_url")
+            or (qa_entry or {}).get("clip_url")
+            or (clip_meta or {}).get("clip_url")
+        )
+        explicit_ev_url = (
+            src.get("evidence_clip_url")
+            or (qa_entry or {}).get("evidence_clip_url")
+            or (clip_meta or {}).get("evidence_clip_url")
+        )
+
+        def _is_web_url(u: Any) -> bool:
+            return isinstance(u, str) and u.startswith(("/", "http://", "https://", "data:"))
+
+        if sid:
+            thumb_url = (explicit_thumb_url if _is_web_url(explicit_thumb_url) else None) or (f"/thumbs/{sid}/{eid}.jpg" if thumb_path else None)
+            clip_url = (explicit_clip_url if _is_web_url(explicit_clip_url) else None) or (f"/clips/{sid}/{eid}.mp4" if clip_path else None)
+            evidence_url = (explicit_ev_url if _is_web_url(explicit_ev_url) else None) or (f"/evidence/{sid}/{eid}.mp4" if evidence_path else None)
+        else:
+            thumb_url = explicit_thumb_url or (thumb_rel if thumb_path else None)
+            clip_url = explicit_clip_url or (clip_rel if clip_path else None)
+            evidence_url = explicit_ev_url or (evidence_rel if evidence_path else None)
+
+        row_dl = src.get("download_allowed")
+        if row_dl is None and isinstance(qa_entry, dict):
+            row_dl = qa_entry.get("download_allowed")
+        if row_dl is None and isinstance(clip_meta, dict):
+            row_dl = clip_meta.get("download_allowed")
+        download_allowed = bool(row_dl) if row_dl is not None else dl_default
+
+        # Derive error_class strictly from ball_received (never imputed)
+        br_val, br_unc, _ = _measured_parts(taps.get("ball_received"))
+        if br_unc or br_val is None:
+            derived_class = None
+        else:
+            derived_class = "forced" if str(br_val) == "difficult" else "unforced"
+
+        normalized.append({
+            "error_id": eid,
+            "point_index": src.get("point_index"),
+            "rally_index": src.get("rally_index"),
+            "player_id": src.get("player_id"),
+            "t_contact_s": float(t_val) if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) else None,
+            "t_result_s": src.get("t_result_s"),
+            "taps": taps,
+            "error_class": derived_class,
+            "qa": qa,
+            "thumb_path": thumb_path,
+            "thumb_relpath": thumb_rel if thumb_path else None,
+            "thumbnail_url": thumb_url,
+            "clip_path": clip_path,
+            "clip_relpath": clip_rel if clip_path else None,
+            "clip_url": clip_url,
+            "evidence_path": evidence_path,
+            "evidence_relpath": evidence_rel if evidence_path else None,
+            "evidence_clip_url": evidence_url,
+            "download_allowed": download_allowed,
+            "thumbnail_offset_s": src.get("thumbnail_offset_s", (qa_entry or {}).get("thumbnail_offset_s")),
+            "start_s": src.get("start_s", (qa_entry or {}).get("start_s")),
+            "end_s": src.get("end_s", (qa_entry or {}).get("end_s")),
+        })
+
+    expected = manifest.get("expected_error_count")
+    if expected is None and isinstance(raw_qa, dict):
+        expected = raw_qa.get("expected_error_count")
+    if expected is None:
+        expected = len(normalized)
+
+    summary = {
+        "match_id": manifest.get("match_id") or (raw_qa.get("match_id") if isinstance(raw_qa, dict) else None),
+        "video_filename": manifest.get("video_filename") or session.get("video"),
+        "tracked_player": manifest.get("tracked_player"),
+        "expected_error_count": expected,
+        "total_rows": len(normalized),
+        "counts": counts,
+        "download_allowed": dl_default,
+        "serves": manifest.get("serves") if isinstance(manifest.get("serves"), list) else [],
+    }
+    return normalized, summary
+
+
+def _qa_badge_html(qa: dict[str, Any]) -> str:
+    status = str(qa.get("status") or "pending")
+    reasons = [str(r) for r in (qa.get("reasons") or []) if r]
+    if status == "attached":
+        return '<span class="te-qa te-qa-attached">Attached</span>'
+    if status == "needs_review":
+        return '<span class="te-qa te-qa-review">Needs review</span>'
+    if status == "flagged":
+        label = "Flagged: " + ", ".join(reasons) if reasons else "Flagged"
+        return f'<span class="te-qa te-qa-flagged">{html.escape(label)}</span>'
+    return '<span class="te-qa te-qa-pending">Pending</span>'
+
+
+def _te_tap_cell_html(mv: Any, *, kind: str = "raw", extra: str = "") -> str:
+    text, unc, reason = _fmt_measured_text(mv, kind=kind)
+    if unc:
+        title_attr = f' title="{html.escape(reason, quote=True)}"' if reason else ""
+        return f'<td><span class="te-uncertain"{title_attr}>Uncertain</span></td>'
+    return f'<td><span class="te-val">{html.escape(text)}</span>{extra}</td>'
+
+
+_TE_CSS = """
+.te-summary{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0 14px}
+.te-table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:10px}
+.te-table{width:100%;border-collapse:collapse;font-size:13px}
+.te-table th,.te-table td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.te-table th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--bg);white-space:nowrap}
+.te-table tr:last-child td{border-bottom:0}
+.te-thumb{width:112px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;border:1px solid var(--border);display:block;background:#000}
+.te-video{width:220px;max-width:100%;border-radius:6px;background:#000;display:block}
+.te-uncertain{display:inline-block;padding:1px 6px;border-radius:5px;font-size:11px;color:var(--muted);border:1px dashed var(--border);font-style:italic}
+.te-class{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+.te-qa{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.te-qa-attached{background:rgba(22,163,74,.16);color:#16a34a;border:1px solid rgba(22,163,74,.35)}
+.te-qa-review{background:rgba(245,166,35,.16);color:#d97706;border:1px solid rgba(245,166,35,.35)}
+.te-qa-flagged{background:rgba(229,72,77,.16);color:#e5484d;border:1px solid rgba(229,72,77,.35)}
+.te-qa-pending{background:rgba(138,143,152,.14);color:var(--muted);border:1px solid var(--border)}
+.te-toggle{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;margin-top:6px}
+.te-toggle button{border:0;background:transparent;color:var(--muted);padding:3px 8px;font-size:11px;cursor:pointer}
+.te-toggle button.on{background:var(--accent);color:#fff}
+.te-dl{display:inline-block;margin-top:6px;padding:3px 8px;font-size:11px;border-radius:6px;border:1px solid var(--border);color:var(--accent);text-decoration:none}
+"""
+
+
+_TE_JS = """
+<script>
+(function(){
+  document.addEventListener('click',function(ev){
+    var btn=ev.target.closest('[data-te-src]');
+    if(!btn)return;
+    var row=btn.closest('[data-te-row]');
+    if(!row)return;
+    var vid=row.querySelector('video.te-video');
+    if(!vid)return;
+    var nextSrc=btn.getAttribute('data-te-src');
+    if(!nextSrc)return;
+    var wasPlaying=!vid.paused;
+    vid.src=nextSrc;
+    vid.load();
+    if(wasPlaying)vid.play().catch(function(){});
+    row.querySelectorAll('[data-te-src]').forEach(function(b){b.classList.toggle('on',b===btn);});
+    var dl=row.querySelector('a.te-dl');
+    if(dl){dl.setAttribute('href',nextSrc);}
+  });
+})();
+</script>
+"""
+
+
+def _render_tenniserror_section(out_dir: Path, session: dict[str, Any]) -> str:
+    """Render TennisError 7-tap error-row table with embedded thumbnails and on-tap external video playback."""
+    rows, summary = collect_tenniserror_rows(out_dir, session)
+    counts = summary["counts"]
+    expected = summary["expected_error_count"]
+    match_id = summary.get("match_id")
+    tp = summary.get("tracked_player") if isinstance(summary.get("tracked_player"), dict) else None
+
+    meta_bits: list[str] = []
+    if match_id:
+        meta_bits.append(f'<span>Match <code>{html.escape(str(match_id))}</code></span>')
+    if tp:
+        tp_desc = " / ".join(
+            str(x) for x in (tp.get("display_name") or tp.get("player_id"), tp.get("shirt_color"), tp.get("handedness"))
+            if x
+        )
+        if tp_desc:
+            meta_bits.append(f'<span>Tracked: <b>{html.escape(tp_desc)}</b></span>')
+    meta_bits.append(f'<span class="tnum"><b>{summary["total_rows"]} / {expected}</b> errors accounted for</span>')
+    meta_bits.append(f'<span class="te-qa te-qa-attached">Attached: {counts.get("attached", 0)}</span>')
+    meta_bits.append(f'<span class="te-qa te-qa-review">Needs review: {counts.get("needs_review", 0)}</span>')
+    meta_bits.append(f'<span class="te-qa te-qa-flagged">Flagged: {counts.get("flagged", 0)}</span>')
+    if counts.get("pending", 0):
+        meta_bits.append(f'<span class="te-qa te-qa-pending">Pending: {counts.get("pending", 0)}</span>')
+
+    tr_parts: list[str] = []
+    for r in rows:
+        eid = html.escape(str(r["error_id"]))
+        t_contact = r["t_contact_s"]
+        t_html = f'<span class="tnum">{t_contact:.2f}s</span>' if t_contact is not None else '<span class="te-uncertain">Uncertain</span>'
+        taps = r["taps"]
+
+        # Ball received + derived Forced/Unforced
+        err_cls = r.get("error_class")
+        cls_extra = (
+            f'<span class="te-class">{html.escape(err_cls.capitalize())}</span>'
+            if err_cls else '<span class="te-class te-uncertain">Uncertain</span>'
+        )
+        ball_td = _te_tap_cell_html(taps.get("ball_received"), kind="ball_received", extra=cls_extra)
+
+        # Runway + optional runway_side
+        rs_val, rs_unc, _ = _measured_parts(taps.get("runway_side"))
+        runway_extra = f'<span class="te-class">{html.escape(str(rs_val))}</span>' if (not rs_unc and rs_val is not None) else ""
+        runway_td = _te_tap_cell_html(taps.get("runway"), extra=runway_extra)
+
+        zone_td = _te_tap_cell_html(taps.get("court_zone"))
+        wing_td = _te_tap_cell_html(taps.get("wing"))
+        strike_td = _te_tap_cell_html(taps.get("strike_zone"))
+        ros_td = _te_tap_cell_html(taps.get("return_of_serve"), kind="bool")
+        result_td = _te_tap_cell_html(taps.get("result"), kind="result")
+
+        # Thumbnail still: prefer embedded base64 JPEG from disk; fall back to thumbnail_url
+        poster_src: str | None = None
+        if r.get("thumb_path") is not None:
+            poster_src = _img_data_uri(r["thumb_path"])
+        if poster_src is None and r.get("thumbnail_url"):
+            poster_src = str(r["thumbnail_url"])
+
+        clip_url = r.get("clip_url")
+        ev_url = r.get("evidence_clip_url")
+        dl_allowed = bool(r.get("download_allowed"))
+
+        if clip_url:
+            poster_attr = f' poster="{html.escape(poster_src, quote=True)}"' if poster_src else ""
+            media_html = (
+                f'<video class="te-video" preload="none" controls playsinline{poster_attr} '
+                f'src="{html.escape(str(clip_url), quote=True)}"></video>'
+            )
+            if ev_url:
+                media_html += (
+                    '<div class="te-toggle" role="group" aria-label="Clip view">'
+                    f'<button type="button" class="on" data-te-src="{html.escape(str(clip_url), quote=True)}">Clean clip</button>'
+                    f'<button type="button" data-te-src="{html.escape(str(ev_url), quote=True)}">Marked evidence</button>'
+                    '</div>'
+                )
+            if dl_allowed:
+                media_html += (
+                    f'<div><a class="te-dl" href="{html.escape(str(clip_url), quote=True)}" download>Download clip</a></div>'
+                )
+        elif ev_url:
+            poster_attr = f' poster="{html.escape(poster_src, quote=True)}"' if poster_src else ""
+            media_html = (
+                f'<video class="te-video" preload="none" controls playsinline{poster_attr} '
+                f'src="{html.escape(str(ev_url), quote=True)}"></video>'
+            )
+            if dl_allowed:
+                media_html += (
+                    f'<div><a class="te-dl" href="{html.escape(str(ev_url), quote=True)}" download>Download clip</a></div>'
+                )
+        elif poster_src:
+            media_html = f'<img class="te-thumb" src="{html.escape(poster_src, quote=True)}" alt="Thumbnail for {eid}">'
+        else:
+            media_html = '<span class="muted" style="font-size:12px">No clip attached</span>'
+
+        qa = r["qa"]
+        qa_html = _qa_badge_html(qa)
+        if qa.get("notes"):
+            qa_html += f'<div class="muted" style="font-size:11px;margin-top:4px">{html.escape(str(qa["notes"]))}</div>'
+
+        tr_parts.append(
+            f'<tr data-te-row="{eid}">'
+            f'<td><code>{eid}</code><div style="margin-top:4px">{t_html}</div></td>'
+            f'<td>{media_html}</td>'
+            f'{ball_td}{zone_td}{runway_td}{wing_td}{strike_td}{ros_td}{result_td}'
+            f'<td>{qa_html}</td>'
+            f'</tr>'
+        )
+
+    return (
+        f'<style>{_TE_CSS}</style>'
+        '<div class="panel" id="tenniserror-report">'
+        '<h2 style="margin-top:0">TennisError 7-tap error rows</h2>'
+        f'<div class="te-summary">{"".join(meta_bits)}</div>'
+        '<div class="te-table-wrap"><table class="te-table">'
+        '<thead><tr>'
+        '<th>Error / Time</th><th>Thumbnail &amp; Clip</th>'
+        '<th>Ball Received</th><th>Zone</th><th>Runway</th><th>Wing</th>'
+        '<th>Strike Zone</th><th>ROS</th><th>Result</th><th>QA Status</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(tr_parts)}</tbody>'
+        '</table></div>'
+        '</div>'
+        f'{_TE_JS}'
+    )
+
+
 def render_html(out_dir: Path, session: dict[str, Any]) -> str:
     activity = None
     apath = out_dir / "activity.json"
@@ -400,11 +916,18 @@ def render_html(out_dir: Path, session: dict[str, Any]) -> str:
         parts.append(f'<span class="stat"><b>{rs["clips_failed"]}</b><span>clips skipped</span></span>')
     parts.append("</div>")
 
-    # timeline
-    parts.append('<div class="panel"><h2 style="margin-top:0">Session timeline</h2>')
-    parts.append('<div class="muted" style="font-size:13px;margin-bottom:8px">Rally blocks below; stroke ticks above, colored by worst flag (red high / amber medium).</div>')
-    parts.append(_timeline_svg(session, activity))
-    parts.append("</div>")
+    # dedicated TennisError 7-tap error rows (when manifest / QA / rows present)
+    te_mode = is_tenniserror_session(session)
+    if te_mode:
+        parts.append(_render_tenniserror_section(out_dir, session))
+
+    # timeline (skip empty shell only for pure TennisError sessions with no VLM clips)
+    clips_all = [c for c in session.get("clips", []) if isinstance(c, dict)]
+    if clips_all or not te_mode:
+        parts.append('<div class="panel"><h2 style="margin-top:0">Session timeline</h2>')
+        parts.append('<div class="muted" style="font-size:13px;margin-bottom:8px">Rally blocks below; stroke ticks above, colored by worst flag (red high / amber medium).</div>')
+        parts.append(_timeline_svg(session, activity))
+        parts.append("</div>")
 
     # the flagship analyses, same renderers as the live app (deferred import:
     # webui imports from this module at load time)
@@ -484,24 +1007,25 @@ def render_html(out_dir: Path, session: dict[str, Any]) -> str:
     notable = [c for c in active if _noteworthy(c)] or active[:8]
     routine = [c for c in active if c not in notable]
 
-    parts.append("<h2>Rallies</h2>")
-    if len(notable) < len(active):
-        parts.append(f'<div class="muted" style="font-size:13px;margin-bottom:8px">'
-                     f'{len(notable)} of {len(ok_clips)} rallies carry errors or flags - shown first.</div>')
-    parts.extend(_clip_card(c) for c in notable)
-    if routine:
-        parts.append(f'<details><summary>Show {len(routine)} more rallies (no flags or error outcomes)</summary>'
-                     + "".join(_clip_card(c, with_thumbs=False) for c in routine) + "</details>")
-    if quiet or skipped:
-        lines = [f'<div class="muted" style="padding:2px 0">Clip {c.get("index", "?")} - '
-                 f'{(c.get("analysis") or {}).get("start_s", 0):.1f}-'
-                 f'{(c.get("analysis") or {}).get("end_s", 0):.1f}s - no strokes</div>'
-                 for c in quiet]
-        lines += [f'<div class="muted" style="padding:2px 0">Clip {c.get("index", "?")} - '
-                  f'skipped ({html.escape(str(c.get("error", "")))})</div>' for c in skipped]
-        parts.append(f'<details><summary>{len(quiet)} quiet clips (no strokes)'
-                     f'{" - " + str(len(skipped)) + " skipped" if skipped else ""}</summary>'
-                     f'<div class="panel" style="margin-top:8px">{"".join(lines)}</div></details>')
+    if clips_all or not te_mode:
+        parts.append("<h2>Rallies</h2>")
+        if len(notable) < len(active):
+            parts.append(f'<div class="muted" style="font-size:13px;margin-bottom:8px">'
+                         f'{len(notable)} of {len(ok_clips)} rallies carry errors or flags - shown first.</div>')
+        parts.extend(_clip_card(c) for c in notable)
+        if routine:
+            parts.append(f'<details><summary>Show {len(routine)} more rallies (no flags or error outcomes)</summary>'
+                         + "".join(_clip_card(c, with_thumbs=False) for c in routine) + "</details>")
+        if quiet or skipped:
+            lines = [f'<div class="muted" style="padding:2px 0">Clip {c.get("index", "?")} - '
+                     f'{(c.get("analysis") or {}).get("start_s", 0):.1f}-'
+                     f'{(c.get("analysis") or {}).get("end_s", 0):.1f}s - no strokes</div>'
+                     for c in quiet]
+            lines += [f'<div class="muted" style="padding:2px 0">Clip {c.get("index", "?")} - '
+                      f'skipped ({html.escape(str(c.get("error", "")))})</div>' for c in skipped]
+            parts.append(f'<details><summary>{len(quiet)} quiet clips (no strokes)'
+                         f'{" - " + str(len(skipped)) + " skipped" if skipped else ""}</summary>'
+                         f'<div class="panel" style="margin-top:8px">{"".join(lines)}</div></details>')
 
     # embedded markdown report
     md_path = out_dir / "session_report.md"

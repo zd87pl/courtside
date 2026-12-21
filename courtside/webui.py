@@ -21,7 +21,12 @@ from .clips import (
     match_error_for_time, resolve_source_video, session_crop_box, session_duration,
 )
 from .report import cost_summary_line
-from .report_html import _clip_frames, _frame_for_time, _md_to_html, collect_flag_moments
+from .report_html import (
+    _clip_frames, _fmt_measured_text, _frame_for_time, _md_to_html,
+    _measured_parts, collect_flag_moments, collect_tenniserror_rows,
+    is_tenniserror_session, tenniserror_download_allowed,
+)
+from .tenniserror_schema import CLIP_FLAG_REASONS
 
 # severity -> (color, label). Labels always accompany the color.
 SEV = {
@@ -392,6 +397,29 @@ input::placeholder{color:var(--muted)}
 .clip-keys{font-size:11.5px;color:var(--muted)}
 .cell-click{cursor:pointer;transition:transform .08s,box-shadow .12s}
 .cell-click:hover{transform:scale(1.04);box-shadow:0 0 0 2px var(--accent)}
+
+/* TennisError 7-tap review & QA controls */
+.te-ui-wrap{overflow-x:auto;border:1px solid var(--border-2);border-radius:11px;margin-top:8px}
+.te-ui-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.te-ui-table th,.te-ui-table td{padding:8px 9px;border-bottom:1px solid var(--border-2);text-align:left;vertical-align:middle}
+.te-ui-table th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--surface-2);white-space:nowrap}
+.te-ui-table tr:last-child td{border-bottom:0}
+.te-ui-thumb-btn{padding:0;border:0;background:transparent;cursor:pointer;position:relative;display:block}
+.te-ui-thumb{width:96px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;border:1px solid var(--border);display:block;background:#000}
+.te-ui-thumb-ph{width:96px;aspect-ratio:16/9;border-radius:6px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;background:var(--surface-2);color:var(--muted);font-size:10px}
+.te-ui-play{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:15px;text-shadow:0 1px 4px rgba(0,0,0,.8);pointer-events:none}
+.te-ui-uncertain{display:inline-block;padding:1px 6px;border-radius:5px;font-size:11px;color:var(--muted);border:1px dashed var(--border);font-style:italic}
+.te-ui-sub{display:block;font-size:10.5px;color:var(--muted);margin-top:2px}
+.te-qa-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:650;white-space:nowrap}
+.te-qa-pill.attached{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good-ink);border:1px solid color-mix(in srgb,var(--good) 40%,transparent)}
+.te-qa-pill.needs_review{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+.te-qa-pill.flagged{background:color-mix(in srgb,var(--crit) 16%,transparent);color:var(--crit);border:1px solid color-mix(in srgb,var(--crit) 40%,transparent)}
+.te-qa-pill.pending{background:var(--surface-2);color:var(--muted);border:1px solid var(--border)}
+.te-qa-actions{display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin-top:5px}
+.te-qa-actions select{padding:3px 6px;font-size:11px;border-radius:6px;width:auto;max-width:165px}
+.te-qa-actions .btn-sm{padding:3px 8px;font-size:11px;border-radius:6px}
+.te-qa-msg{font-size:11px;color:var(--muted);margin-top:3px}
+.err-thumb{width:64px;aspect-ratio:16/9;object-fit:cover;border-radius:5px;border:1px solid var(--border);display:block;background:#000}
 
 @media (max-width:820px){
   .app{flex-direction:column}
@@ -931,6 +959,44 @@ def render_session(ref, *, source_available: bool | None = None) -> str:
   <div class="tile"><b class="tnum">{_e(peak) if peak else "&mdash;"}</b><span>peak GB</span>{f'<div class="sub">{_e(fail)} clip(s) skipped</div>' if fail else ''}</div>
 </div>""")
 
+    # TennisError normalized rows (when session contains manifest/QA/rows)
+    te_mode = is_tenniserror_session(doc)
+    te_rows: list[dict] = []
+    te_summary: dict = {}
+    dl_allowed = tenniserror_download_allowed(doc)
+    if te_mode:
+        te_rows, te_summary = collect_tenniserror_rows(sdir, doc, sid=sid)
+
+    # Convert TennisError rows into drawer-compatible entries when present
+    te_drawer_errors: list[dict] = []
+    for r in te_rows:
+        t_c = r.get("t_contact_s")
+        t_anchor = float(t_c) if isinstance(t_c, (int, float)) else 0.0
+        qa = r.get("qa") or {}
+        te_drawer_errors.append({
+            "id": r["error_id"],
+            "t_s": t_anchor,
+            "t_anchor": t_anchor,
+            "rally_start_s": float(r["start_s"]) if isinstance(r.get("start_s"), (int, float)) else max(0.0, t_anchor - 2.0),
+            "rally_end_s": float(r["end_s"]) if isinstance(r.get("end_s"), (int, float)) else t_anchor + 3.0,
+            "stroke": (r.get("taps") or {}).get("wing", {}).get("value") if isinstance((r.get("taps") or {}).get("wing"), dict) else "error",
+            "player": str(r.get("player_id") or "tracked"),
+            "severity": "high" if qa.get("status") == "flagged" else ("medium" if qa.get("status") == "needs_review" else "low"),
+            "primary_code": r["error_id"],
+            "outcome": (r.get("taps") or {}).get("result", {}).get("value") if isinstance((r.get("taps") or {}).get("result"), dict) else None,
+            "flags": [],
+            "poster_url": r.get("thumbnail_url"),
+            "thumbnail_url": r.get("thumbnail_url"),
+            "clip_url": r.get("clip_url"),
+            "evidence_clip_url": r.get("evidence_clip_url"),
+            "download_allowed": bool(r.get("download_allowed")),
+            "qa_status": qa.get("status"),
+            "qa_reasons": qa.get("reasons") or [],
+            "qa_notes": qa.get("notes") or "",
+            "is_tenniserror": True,
+        })
+    drawer_errors = te_drawer_errors if (te_mode and te_drawer_errors and not errors) else (errors + te_drawer_errors if te_mode else errors)
+
     parts.append(_timeline(sid, doc, activity, errors=errors))
 
     cq = _dget(_dget(doc, "contact_quality") or {}, "summary") or {}
@@ -955,9 +1021,16 @@ def render_session(ref, *, source_available: bool | None = None) -> str:
         parts.append(_calibration_card(sid))
 
     # unified error review panel: every marked error is clickable for instant clip replay
-    if errors:
-        parts.append(_errors_panel(sid, errors, source_available=source_available,
-                                   video_name=str(_dget(doc, "video") or "")))
+    if errors or te_rows:
+        parts.append(_errors_panel(
+            sid,
+            errors,
+            source_available=source_available,
+            video_name=str(_dget(doc, "video") or ""),
+            tenniserror_rows=te_rows or None,
+            tenniserror_summary=te_summary or None,
+            download_allowed=dl_allowed,
+        ))
 
     # experimental court map: where the errors happened
     cm_path = sdir / "courtmap.json"
@@ -1109,9 +1182,10 @@ window.addEventListener('hashchange',openClipTarget);openClipTarget();
         parts.append('<div class="kicker">Coaching report<span class="rule"></span></div>')
         parts.append(f'<div class="card rep">{_md_to_html(md.read_text(), ts_linker=_link_ts)}</div>')
 
-    parts.append(_clip_drawer_html(sid, doc, errors,
+    parts.append(_clip_drawer_html(sid, doc, drawer_errors,
                                    source_available=source_available,
-                                   crop_available=crop_available))
+                                   crop_available=crop_available,
+                                   download_allowed=dl_allowed))
 
     return _page(ref.title, "".join(parts), crumb="session")
 
@@ -1741,8 +1815,154 @@ def _moment_card(sid: str, m: dict, *, error_id: str | None = None) -> str:
 _OUTCOME_LABELS = {"net": "net", "out_long": "out long", "out_wide": "out wide"}
 
 
-def _errors_panel(sid: str, errors: list[dict], *, source_available: bool, video_name: str = "") -> str:
+def _te_qa_badge_text(status: str, reasons: list[str]) -> str:
+    if status == "attached":
+        return "Attached"
+    if status == "needs_review":
+        return "Needs review"
+    if status == "flagged":
+        return "Flagged: " + ", ".join(reasons) if reasons else "Flagged"
+    return "Pending"
+
+
+def _te_ui_tap_cell(mv: Any, *, kind: str = "raw", extra: str = "") -> str:
+    text, unc, reason = _fmt_measured_text(mv, kind=kind)
+    if unc:
+        title_attr = f' title="{_e(reason)}"' if reason else ""
+        return f'<td><span class="te-ui-uncertain"{title_attr}>Uncertain</span></td>'
+    return f'<td><span>{_e(text)}</span>{extra}</td>'
+
+
+def _tenniserror_table_html(
+    sid: str,
+    te_rows: list[dict],
+    te_summary: dict | None = None,
+) -> str:
+    summary = te_summary or {}
+    counts = summary.get("counts") or {}
+    expected = summary.get("expected_error_count", len(te_rows))
+    reason_opts = "".join(
+        f'<option value="{_e(r)}">{_e(r.replace("_", " "))}</option>'
+        for r in CLIP_FLAG_REASONS
+    )
+
+    body_rows: list[str] = []
+    for r in te_rows:
+        eid = str(r["error_id"])
+        t_c = r.get("t_contact_s")
+        t_html = (
+            f'<span class="tnum">{t_c:.2f}s</span>'
+            if isinstance(t_c, (int, float))
+            else '<span class="te-ui-uncertain">Uncertain</span>'
+        )
+        taps = r.get("taps") or {}
+        err_cls = r.get("error_class")
+        cls_extra = (
+            f'<span class="te-ui-sub">{_e(err_cls.capitalize())}</span>'
+            if err_cls else '<span class="te-ui-sub te-ui-uncertain">Uncertain</span>'
+        )
+        rs_val, rs_unc, _ = _measured_parts(taps.get("runway_side"))
+        runway_extra = (
+            f'<span class="te-ui-sub">{_e(str(rs_val))}</span>'
+            if (not rs_unc and rs_val is not None) else ""
+        )
+
+        thumb_url = r.get("thumbnail_url")
+        if thumb_url:
+            thumb_inner = (
+                f'<img class="te-ui-thumb" loading="lazy" src="{_e(thumb_url)}" '
+                f'alt="Thumbnail for {_e(eid)}"><span class="te-ui-play">&#9654;</span>'
+            )
+        else:
+            thumb_inner = '<div class="te-ui-thumb-ph">No thumb</div>'
+
+        qa = r.get("qa") or {}
+        qa_status = str(qa.get("status") or "pending")
+        qa_reasons = [str(x) for x in (qa.get("reasons") or []) if x]
+        qa_label = _te_qa_badge_text(qa_status, qa_reasons)
+
+        has_clip = bool(r.get("clip_url") or r.get("evidence_clip_url"))
+        play_btn = (
+            f'<button type="button" class="te-ui-thumb-btn" data-error-id="{_e(eid)}" '
+            f'title="Play clip for {_e(eid)}">{thumb_inner}</button>'
+            if has_clip else thumb_inner
+        )
+        ev_tag = ' <span class="tag">Marked</span>' if r.get("evidence_clip_url") else ""
+
+        body_rows.append(
+            f'<tr class="te-ui-row" data-te-row="{_e(eid)}">'
+            f'<td>{play_btn}</td>'
+            f'<td><code>{_e(eid)}</code><div style="margin-top:3px">{t_html}{ev_tag}</div></td>'
+            f'{_te_ui_tap_cell(taps.get("ball_received"), kind="ball_received", extra=cls_extra)}'
+            f'{_te_ui_tap_cell(taps.get("court_zone"))}'
+            f'{_te_ui_tap_cell(taps.get("runway"), extra=runway_extra)}'
+            f'{_te_ui_tap_cell(taps.get("wing"))}'
+            f'{_te_ui_tap_cell(taps.get("strike_zone"))}'
+            f'{_te_ui_tap_cell(taps.get("return_of_serve"), kind="bool")}'
+            f'{_te_ui_tap_cell(taps.get("result"), kind="result")}'
+            f'<td>'
+            f'<span class="te-qa-pill {_e(qa_status)}" data-qa-badge="{_e(eid)}">{_e(qa_label)}</span>'
+            f'<div class="te-qa-actions">'
+            f'<button type="button" class="btn btn-sm" data-qa-approve="{_e(eid)}"'
+            f'{" disabled" if not r.get("clip_url") else ""}>Approve</button>'
+            f'<select data-qa-reason="{_e(eid)}" aria-label="Flag reason for {_e(eid)}">'
+            f'<option value="">Flag reason&hellip;</option>{reason_opts}</select>'
+            f'<button type="button" class="btn btn-sm btn-danger" data-qa-flag="{_e(eid)}">Flag</button>'
+            f'</div>'
+            f'<div class="te-qa-msg" data-qa-msg="{_e(eid)}"></div>'
+            f'</td>'
+            f'</tr>'
+        )
+
+    qa_summary_html = (
+        '<div class="legend" style="margin:0 0 8px">'
+        f'<span class="tnum"><b>{len(te_rows)} / {_e(expected)}</b> expected errors</span>'
+        f'<span class="te-qa-pill attached" id="te-cnt-attached">Attached: {int(_num(counts.get("attached")))}</span>'
+        f'<span class="te-qa-pill needs_review" id="te-cnt-needs_review">Needs review: {int(_num(counts.get("needs_review")))}</span>'
+        f'<span class="te-qa-pill flagged" id="te-cnt-flagged">Flagged: {int(_num(counts.get("flagged")))}</span>'
+        f'<span class="te-qa-pill pending" id="te-cnt-pending">Pending: {int(_num(counts.get("pending")))}</span>'
+        '</div>'
+    )
+    return (
+        f'{qa_summary_html}'
+        '<div class="te-ui-wrap"><table class="te-ui-table">'
+        '<thead><tr>'
+        '<th>Thumbnail</th><th>Error / Time</th>'
+        '<th>Ball Received</th><th>Zone</th><th>Runway</th><th>Wing</th>'
+        '<th>Strike Zone</th><th>ROS</th><th>Result</th><th>QA Review</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        '</table></div>'
+    )
+
+
+def _errors_panel(
+    sid: str,
+    errors: list[dict],
+    *,
+    source_available: bool,
+    video_name: str = "",
+    tenniserror_rows: list[dict] | None = None,
+    tenniserror_summary: dict | None = None,
+    download_allowed: bool = True,
+) -> str:
     """Filterable list of every marked error, each clickable to replay its clip."""
+    te_block = _tenniserror_table_html(sid, tenniserror_rows, tenniserror_summary) if tenniserror_rows else ""
+    if not errors and tenniserror_rows:
+        dl_note = (
+            "Clip downloads enabled."
+            if download_allowed
+            else "Report-only playback (clip downloads disabled)."
+        )
+        return (
+            '<div class="card" id="errors-review">'
+            '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap">'
+            f'<div><h2>Errors to review <span class="crumb tnum">({len(tenniserror_rows)})</span></h2>'
+            f'<p class="hint">TennisError 7-tap error rows. Click a thumbnail to play the full-quality clip; '
+            f'uncertain measurements stay blank / &ldquo;Uncertain&rdquo;. {_e(dl_note)}</p></div>'
+            f'</div>{te_block}</div>'
+        )
+
     n_all = len(errors)
     n_crit_warn = sum(1 for e in errors if e.get("severity") in ("high", "medium"))
     n_ball = sum(1 for e in errors if e.get("outcome") in _OUTCOME_LABELS)
@@ -1853,6 +2073,7 @@ def _errors_panel(sid: str, errors: list[dict], *, source_available: bool, video
       <option value="sev">Severity first</option>
     </select>
   </div>
+  {te_block}
   <div class="err-list" id="cs-err-list">{"".join(rows)}</div>
 </div>"""
 
@@ -1890,6 +2111,7 @@ _CLIP_DRAWER_JS = r"""
   var mlMid = document.getElementById('cs-clip-lmid');
   var mlEnd = document.getElementById('cs-clip-lend');
   var modeWrap = document.getElementById('cs-clip-modes');
+  var viewToggle = document.getElementById('cs-clip-view-toggle');
   var cropBtn = document.getElementById('cs-clip-crop');
   var loopBtn = document.getElementById('cs-clip-loop');
   var dlLink = document.getElementById('cs-clip-dl');
@@ -1909,6 +2131,7 @@ _CLIP_DRAWER_JS = r"""
     loop: true,
     crop: false,
     assetMode: 'clip',
+    viewMode: 'clean',
     markerOffset: 3,
     clipDur: 6,
     reqSeq: 0
@@ -2024,6 +2247,18 @@ _CLIP_DRAWER_JS = r"""
         end: err.t_anchor + 1.5,
         marker: 1.5,
         isAsset: true,
+        label: fmtMMSS(err.t_anchor, true)
+      };
+    }
+    if (err.clip_url || err.evidence_clip_url) {
+      var chosen = (state.viewMode === 'evidence' && err.evidence_clip_url) ? err.evidence_clip_url : (err.clip_url || err.evidence_clip_url);
+      var sTE = err.rally_start_s != null ? err.rally_start_s : Math.max(0, err.t_anchor - 2);
+      var eTE = err.rally_end_s != null ? err.rally_end_s : err.t_anchor + 3;
+      return {
+        url: chosen,
+        start: sTE,
+        end: eTE,
+        marker: Math.max(0, err.t_anchor - sTE),
         label: fmtMMSS(err.t_anchor, true)
       };
     }
@@ -2156,13 +2391,33 @@ _CLIP_DRAWER_JS = r"""
     mmark.style.display = params.isAsset ? 'none' : 'block';
     mprog.style.width = '0%';
 
-    // Download link
-    if (params.isAsset) {
-      dlLink.href = params.url;
-      dlLink.setAttribute('download', '');
+    // Clean vs Marked GPU evidence clip toggle
+    if (viewToggle) {
+      var hasEv = !!(err && err.evidence_clip_url && state.assetMode === 'clip');
+      viewToggle.style.display = hasEv ? 'inline-flex' : 'none';
+      viewToggle.querySelectorAll('[data-clip-view]').forEach(function(b){
+        b.classList.toggle('on', b.dataset.clipView === state.viewMode);
+      });
+    }
+
+    // Download link (strictly gated by download_allowed)
+    var canDl = CFG.download_allowed !== false && (!err || err.download_allowed !== false);
+    if (!canDl) {
+      dlLink.style.display = 'none';
+      dlLink.setAttribute('aria-disabled', 'true');
+      dlLink.setAttribute('tabindex', '-1');
+      dlLink.removeAttribute('href');
     } else {
-      dlLink.href = params.url + (params.url.indexOf('?') >= 0 ? '&' : '?') + 'download=1';
-      dlLink.removeAttribute('download');
+      dlLink.style.display = '';
+      dlLink.removeAttribute('aria-disabled');
+      dlLink.removeAttribute('tabindex');
+      if (params.isAsset) {
+        dlLink.href = params.url;
+        dlLink.setAttribute('download', '');
+      } else {
+        dlLink.href = params.url + (params.url.indexOf('?') >= 0 ? '&' : '?') + 'download=1';
+        dlLink.removeAttribute('download');
+      }
     }
 
     // Details body
@@ -2286,6 +2541,7 @@ _CLIP_DRAWER_JS = r"""
     state.playlist = pl;
     state.index = pl.indexOf(id);
     state.assetMode = 'clip';
+    state.viewMode = 'clean';
     openModal();
   }
 
@@ -2353,7 +2609,85 @@ _CLIP_DRAWER_JS = r"""
   });
 
   // ---- delegated click handling across the entire report ----
+  document.querySelectorAll('[data-clip-view]').forEach(function(b){
+    b.addEventListener('click', function(){
+      state.viewMode = b.dataset.clipView || 'clean';
+      renderModal();
+    });
+  });
+
+  // ---- TennisError interactive QA Approve / Flag controls ----
+  function updateQaUi(errorId, data) {
+    var badge = document.querySelector('[data-qa-badge="' + errorId + '"]');
+    var msg = document.querySelector('[data-qa-msg="' + errorId + '"]');
+    if (badge && data.qa) {
+      var st = data.qa.status || 'pending';
+      var rs = data.qa.reasons || [];
+      badge.className = 'te-qa-pill ' + st;
+      badge.textContent = st === 'attached' ? 'Attached'
+        : st === 'needs_review' ? 'Needs review'
+        : st === 'flagged' ? (rs.length ? 'Flagged: ' + rs.join(', ') : 'Flagged')
+        : 'Pending';
+    }
+    if (data.qa_summary && data.qa_summary.counts) {
+      var c = data.qa_summary.counts;
+      ['attached', 'needs_review', 'flagged', 'pending'].forEach(function(k){
+        var el = document.getElementById('te-cnt-' + k);
+        if (el) {
+          var lbl = k === 'needs_review' ? 'Needs review' : (k.charAt(0).toUpperCase() + k.slice(1));
+          el.textContent = lbl + ': ' + (c[k] || 0);
+        }
+      });
+    }
+    if (BY_ID[errorId] && data.qa) {
+      BY_ID[errorId].qa_status = data.qa.status;
+      BY_ID[errorId].qa_reasons = data.qa.reasons || [];
+      BY_ID[errorId].qa_notes = data.qa.notes || '';
+    }
+    if (msg) msg.textContent = 'Saved.';
+  }
+
+  function submitQa(errorId, payload) {
+    var msg = document.querySelector('[data-qa-msg="' + errorId + '"]');
+    if (msg) msg.textContent = 'Saving\u2026';
+    fetch('/api/sessions/' + encodeURIComponent(CFG.sid) + '/qa/' + encodeURIComponent(errorId), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function(r){
+      return r.json().then(function(d){ return {ok: r.ok, data: d}; });
+    }).then(function(res){
+      if (!res.ok) {
+        if (msg) msg.textContent = (res.data && res.data.error) || 'QA update failed.';
+        return;
+      }
+      updateQaUi(errorId, res.data);
+    }).catch(function(){
+      if (msg) msg.textContent = 'Request failed.';
+    });
+  }
+
   document.addEventListener('click', function(ev){
+    var appBtn = ev.target.closest('[data-qa-approve]');
+    if (appBtn) {
+      ev.preventDefault();
+      submitQa(appBtn.dataset.qaApprove, {status: 'attached', reasons: [], notes: '', reviewed_by: 'reviewer'});
+      return;
+    }
+    var flgBtn = ev.target.closest('[data-qa-flag]');
+    if (flgBtn) {
+      ev.preventDefault();
+      var eid = flgBtn.dataset.qaFlag;
+      var sel = document.querySelector('[data-qa-reason="' + eid + '"]');
+      var reason = sel ? sel.value : '';
+      if (!reason) {
+        var msg = document.querySelector('[data-qa-msg="' + eid + '"]');
+        if (msg) msg.textContent = 'Select a flag reason first.';
+        return;
+      }
+      submitQa(eid, {status: 'flagged', reasons: [reason], notes: '', reviewed_by: 'reviewer'});
+      return;
+    }
     var cellEl = ev.target.closest('[data-cell-key]');
     if (cellEl) {
       var ck = cellEl.dataset.cellKey;
@@ -2437,16 +2771,23 @@ def _clip_drawer_html(
     *,
     source_available: bool,
     crop_available: bool,
+    download_allowed: bool = True,
 ) -> str:
     payload = {
         "sid": sid,
         "duration_s": session_duration(doc),
         "source_available": source_available,
         "crop_available": crop_available,
+        "download_allowed": bool(download_allowed),
         "default_pre": DEFAULT_PRE_S,
         "default_post": DEFAULT_POST_S,
         "errors": errors,
     }
+    dl_attrs = (
+        'href="#"'
+        if download_allowed
+        else 'style="display:none" aria-disabled="true" tabindex="-1"'
+    )
     return f"""
 <div class="clip-backdrop" id="cs-clip-backdrop" role="dialog" aria-modal="true" aria-label="Error clip player">
   <div class="clip-modal">
@@ -2479,6 +2820,10 @@ def _clip_drawer_html(
     </div>
     <div class="clip-ctrl">
       <div class="clip-seg" id="cs-clip-modes" style="display:none"></div>
+      <div class="clip-seg" id="cs-clip-view-toggle" style="display:none" role="group" aria-label="Clean vs evidence clip">
+        <button type="button" class="on" data-clip-view="clean">Clean clip</button>
+        <button type="button" data-clip-view="evidence">Marked evidence</button>
+      </div>
       <div class="clip-seg" role="group" aria-label="Playback speed">
         <button type="button" data-clip-spd="0.25">0.25&times;</button>
         <button type="button" data-clip-spd="0.5">0.5&times;</button>
@@ -2494,7 +2839,7 @@ def _clip_drawer_html(
       <button type="button" class="btn-sm" id="cs-clip-jump" title="Seek just before the error moment">Jump to error</button>
       <button type="button" class="btn-sm" id="cs-clip-crop" style="display:none" title="Toggle zoomed court crop">Zoomed</button>
       <span style="flex:1"></span>
-      <a class="btn btn-sm" id="cs-clip-dl" href="#">{_ICONS["download"]} Clip</a>
+      <a class="btn btn-sm" id="cs-clip-dl" {dl_attrs}>{_ICONS["download"]} Clip</a>
     </div>
     <div class="clip-body" id="cs-clip-body"></div>
     <div class="clip-foot">

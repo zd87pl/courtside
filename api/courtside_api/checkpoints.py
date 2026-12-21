@@ -9,6 +9,19 @@ from . import db, storage
 
 FORMAT = 1
 
+_CLIP_FILE_RE = re.compile(r'clip_\d{3,4}(?:\.stats)?\.json')
+_ALLOWED_CHECKPOINT_RE = re.compile(
+    r'(?:clip_\d{3,4}(?:\.stats)?\.json|error_clips_qa\.json|tracking/[A-Za-z0-9._-]+\.json)'
+)
+
+
+def _is_safe_checkpoint_name(name: str) -> bool:
+    if not _ALLOWED_CHECKPOINT_RE.fullmatch(name):
+        return False
+    if '..' in name.split('/') or name.startswith('/'):
+        return False
+    return True
+
 
 def pipeline_hash():
     import courtside
@@ -43,21 +56,41 @@ def restore(job, work: Path, source_etag: str):
         return  # source/options/code changed; do not reuse incompatible results
     out = work / 'out'
     out.mkdir(exist_ok=True)
+    out_resolved = out.resolve()
     for name, value in checkpoint['files'].items():
-        if not re.fullmatch(r'clip_\d{3,4}(?:\.stats)?\.json', name):
+        if not _is_safe_checkpoint_name(name):
             raise RuntimeError('Invalid checkpoint filename')
-        (out / name).write_text(json.dumps(value))
+        target = (out / name).resolve()
+        if out_resolved not in target.parents:
+            raise RuntimeError('Invalid checkpoint filename')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(value))
 
 
 def save(out: Path):
     context = json.loads((out.parent / 'checkpoint-context.json').read_text())
     files = {}
     for path in sorted(out.glob('clip_*.json')):
-        if re.fullmatch(r'clip_\d{3,4}(?:\.stats)?\.json', path.name):
+        if _CLIP_FILE_RE.fullmatch(path.name):
             try:
                 files[path.name] = json.loads(path.read_text())
             except ValueError:
                 continue
+    qa_path = out / 'error_clips_qa.json'
+    if qa_path.is_file():
+        try:
+            files['error_clips_qa.json'] = json.loads(qa_path.read_text())
+        except ValueError:
+            pass
+    tracking_dir = out / 'tracking'
+    if tracking_dir.is_dir():
+        for path in sorted(tracking_dir.glob('*.json')):
+            rel = f'tracking/{path.name}'
+            if _is_safe_checkpoint_name(rel):
+                try:
+                    files[rel] = json.loads(path.read_text())
+                except ValueError:
+                    continue
     if not files:
         return
     jid, attempt, wid = os.environ['COURTSIDE_JOB_ID'], int(os.environ['COURTSIDE_JOB_ATTEMPT']), os.environ['COURTSIDE_JOB_WORKER']

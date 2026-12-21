@@ -316,6 +316,285 @@ def _clips_only(out_dir: Path, video_override: str | None, pre_s: float, post_s:
     return 0 if results else 1
 
 
+def _attach_chart(
+    video: Path,
+    manifest_path: Path,
+    out_dir: Path,
+    *,
+    full_quality: bool = True,
+    gpu_track: bool = False,
+    pre_shot_s: float | None = None,
+    post_result_s: float | None = None,
+    flight_s: float | None = None,
+    allow_clip_download: bool = False,
+    device: str = "auto",
+    tracked_shirt: str | None = None,
+    tracked_hand: str | None = None,
+    clip_crf: int = 18,
+    clip_codec: str = "libx264",
+    eval_ground_truth: Path | None = None,
+) -> int:
+    """TennisError Job 1 (+ optional Job 2) chart-attach pipeline.
+
+    Short-circuits completely BEFORE ``segment.py`` and any VLM calls:
+    zero OpenRouter / local VLM model load or API key required.
+    """
+    from .chart_ingest import load_manifest, validate_manifest_integrity
+    from .clip_qa import build_qa_manifest_summary, save_qa_report, validate_post_cut
+    from .clips import cut_manifest_clips
+    from .tenniserror_schema import (
+        CLIP_FLIGHT_FALLBACK_S,
+        CLIP_POST_RESULT_S,
+        CLIP_PRE_SHOT_S,
+        ClipTimingConfig,
+        TrackedPlayerProfile,
+    )
+
+    if not manifest_path.is_file():
+        _log(f"error: manifest not found: {manifest_path}")
+        return 2
+
+    tracked_player: TrackedPlayerProfile | None = None
+    if manifest_path.suffix.lower() == ".csv":
+        tracked_player = TrackedPlayerProfile(
+            player_id="tracked_player",
+            shirt_color=tracked_shirt or "unknown",
+            handedness=tracked_hand or "right",
+        )
+
+    try:
+        manifest = load_manifest(
+            manifest_path,
+            match_id=video.stem,
+            video_filename=video.name,
+            tracked_player=tracked_player,
+        )
+    except Exception as e:
+        _log(f"error: failed to load manifest {manifest_path}: {e}")
+        return 2
+
+    if tracked_shirt or tracked_hand:
+        tp_data = manifest.tracked_player.model_dump()
+        if tracked_shirt:
+            tp_data["shirt_color"] = tracked_shirt
+        if tracked_hand:
+            tp_data["handedness"] = tracked_hand
+        manifest = manifest.model_copy(
+            update={"tracked_player": TrackedPlayerProfile.model_validate(tp_data)}
+        )
+
+    duration = probe_duration(video)
+    src_res = probe_resolution(video)
+    integrity_issues = validate_manifest_integrity(manifest, video_duration_s=duration if duration > 0 else None)
+    if integrity_issues:
+        _log(f"  ! manifest integrity notes ({len(integrity_issues)}):")
+        for issue in integrity_issues[:10]:
+            _log(f"    - {issue}")
+        if len(integrity_issues) > 10:
+            _log(f"    ... (+{len(integrity_issues) - 10} more)")
+
+    timing = ClipTimingConfig(
+        pre_shot_s=CLIP_PRE_SHOT_S if pre_shot_s is None else max(0.0, float(pre_shot_s)),
+        post_result_s=CLIP_POST_RESULT_S if post_result_s is None else max(0.0, float(post_result_s)),
+        fallback_flight_s=CLIP_FLIGHT_FALLBACK_S if flight_s is None else max(0.0, float(flight_s)),
+    )
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Persist immutable copy of the input manifest for audit trail.
+    (out_dir / "chart_manifest.json").write_text(
+        manifest.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    _log(
+        f"chart attach: match={manifest.match_id} expected_errors={manifest.expected_error_count} "
+        f"full_quality={full_quality} (pre={timing.pre_shot_s:.1f}s, "
+        f"flight={timing.fallback_flight_s:.1f}s, post={timing.post_result_s:.1f}s)"
+    )
+
+    cut_results = cut_manifest_clips(
+        manifest,
+        video,
+        out_dir,
+        timing=timing,
+        full_quality=full_quality,
+        crf=clip_crf,
+        codec=clip_codec,
+    )
+
+    entries: list[dict] = []
+    qa_records = []
+    for err, res in zip(manifest.errors, cut_results):
+        qa = validate_post_cut(
+            err,
+            res,
+            full_quality=full_quality,
+            check_visual=True,
+        )
+        qa_records.append(qa)
+        meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
+        clip_rel = res.get("clip_relpath")
+        thumb_rel = res.get("thumbnail_relpath")
+        entry = {
+            "error_id": err.error_id,
+            "id": err.error_id,
+            "player_id": err.player_id,
+            "point_index": err.point_index,
+            "rally_index": err.rally_index,
+            "t_contact_s": err.t_contact_s,
+            "t_result_s": err.t_result_s,
+            "start_s": res.get("start_s"),
+            "end_s": res.get("end_s"),
+            "expected_duration_s": res.get("expected_duration_s"),
+            "duration_s": res.get("duration_s"),
+            "marker_offset_s": res.get("marker_offset_s"),
+            "thumbnail_offset_s": res.get("thumbnail_offset_s"),
+            "clip_relpath": clip_rel,
+            "thumbnail_relpath": thumb_rel,
+            "evidence_clip_relpath": None,
+            "tracking_relpath": None,
+            "clip_url": clip_rel,
+            "thumbnail_url": thumb_rel,
+            "evidence_clip_url": None,
+            "width": meta.get("width") or None,
+            "height": meta.get("height") or None,
+            "source_width": res.get("source_width"),
+            "source_height": res.get("source_height"),
+            "size_bytes": meta.get("size_bytes") or None,
+            "codec_name": meta.get("codec_name") or None,
+            "nb_frames": meta.get("nb_frames") or None,
+            "metadata": meta or None,
+            "full_quality": full_quality,
+            "source_row_ref": err.source_row_ref,
+            "taps": res.get("taps"),
+            "qa": qa.model_dump(mode="json"),
+            "qa_status": qa.status,
+            "qa_reasons": list(qa.reasons),
+            "qa_notes": qa.notes,
+            "substituted": False,
+            "download_allowed": bool(allow_clip_download),
+        }
+        entries.append(entry)
+
+    # Optional Job 2 GPU tracking (never required for Job 1 chart_attach).
+    if gpu_track:
+        _log(f"running GPU tracking (device={device}) ...")
+        try:
+            from .tracking import run_gpu_tracking
+
+            run_gpu_tracking(manifest, video, out_dir, device=device)
+        except Exception as e:
+            _log(f"  ! GPU tracking failed ({type(e).__name__}: {e}) - continuing with Job 1 outputs")
+        else:
+            for entry in entries:
+                eid = entry["error_id"]
+                ev_path = out_dir / "evidence_clips" / f"{eid}.mp4"
+                tr_path = out_dir / "tracking" / f"{eid}.json"
+                if ev_path.is_file() and ev_path.stat().st_size > 0:
+                    entry["evidence_clip_relpath"] = f"evidence_clips/{eid}.mp4"
+                    entry["evidence_clip_url"] = f"evidence_clips/{eid}.mp4"
+                if tr_path.is_file() and tr_path.stat().st_size > 0:
+                    entry["tracking_relpath"] = f"tracking/{eid}.json"
+
+    qa_path = save_qa_report(
+        out_dir / "error_clips_qa.json",
+        manifest,
+        entries,
+        allow_clip_download=allow_clip_download,
+    )
+    qa_summary = build_qa_manifest_summary(manifest, qa_records)
+    qa_payload = json.loads(qa_path.read_text(encoding="utf-8"))
+
+    total_wall_s = time.perf_counter() - t0
+    session_doc = {
+        "courtside_version": __version__,
+        "mode": "chart_attach",
+        "video": video.name,
+        "video_duration_s": round(duration, 3) if duration else 0.0,
+        "model": "none (chart_attach)",
+        "backend": "chart_attach",
+        "on_device": True,
+        "settings": {
+            "full_quality": full_quality,
+            "gpu_track": gpu_track,
+            "device": device,
+            "clip_crf": clip_crf,
+            "clip_codec": clip_codec,
+            "clip_timing": timing.model_dump(mode="json"),
+            "allow_clip_download": bool(allow_clip_download),
+            "source_width": src_res[0] if src_res else None,
+            "source_height": src_res[1] if src_res else None,
+        },
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "run_stats": {
+            "total_tokens": 0,
+            "total_wall_s": round(total_wall_s, 2),
+            "video_duration_s": round(duration, 3) if duration else 0.0,
+            "realtime_factor": round(duration / total_wall_s, 2) if (duration and total_wall_s > 0) else None,
+            "cloud_equiv_usd": 0.0,
+            "on_device_usd": 0.0,
+            "bytes_uploaded": 0,
+            "clips_ok": qa_summary["counts"]["needs_review"] + qa_summary["counts"]["attached"],
+            "clips_failed": qa_summary["counts"]["flagged"],
+        },
+        "facts": {
+            "total_strokes": 0,
+            "clips_analyzed": 0,
+            "expected_error_count": manifest.expected_error_count,
+            "qa_summary": qa_summary,
+        },
+        "clips": [],
+        "allow_clip_download": bool(allow_clip_download),
+        "tenniserror_manifest": manifest.model_dump(mode="json"),
+        "error_clips": entries,
+        "error_clips_qa": qa_payload,
+        "tenniserror_rows": entries,
+    }
+    if not os.environ.get("COURTSIDE_JOB_ID"):
+        session_doc["source_video"] = str(video)
+
+    (out_dir / "session.json").write_text(json.dumps(session_doc, indent=2, default=str), encoding="utf-8")
+
+    # Optional acceptance evaluation against manual ground truth.
+    if eval_ground_truth is not None:
+        try:
+            from .eval_harness import evaluate_acceptance, generate_qa_checklist_html
+
+            gt_manifest = load_manifest(
+                eval_ground_truth,
+                match_id=manifest.match_id,
+                video_filename=video.name,
+                tracked_player=manifest.tracked_player,
+            )
+            eval_report = evaluate_acceptance(
+                gt_manifest,
+                out_dir,
+                src_width=src_res[0] if src_res else None,
+                src_height=src_res[1] if src_res else None,
+            )
+            (out_dir / "eval_report.json").write_text(
+                json.dumps(eval_report, indent=2, default=str), encoding="utf-8"
+            )
+            generate_qa_checklist_html(eval_report, gt_manifest, out_dir / "eval_qa.html")
+            _log(f"eval report written: {out_dir / 'eval_report.json'} + eval_qa.html")
+        except Exception as e:
+            _log(f"  ! eval harness failed ({type(e).__name__}: {e})")
+
+    try:
+        html_path = write_html_report(out_dir, session_doc)
+        _log(f"report written: {html_path.name}")
+    except Exception as e:
+        _log(f"  ! report.html render warning ({type(e).__name__}: {e})")
+
+    counts = qa_summary["counts"]
+    _log(
+        f"done (chart_attach): {manifest.expected_error_count}/{manifest.expected_error_count} errors "
+        f"(needs_review={counts['needs_review']}, attached={counts['attached']}, flagged={counts['flagged']}) "
+        f"-> {out_dir}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="courtside", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -350,10 +629,39 @@ def main(argv: list[str] | None = None) -> int:
                    help="pre-cut +/- error replay clips for an existing session dir (no model)")
     p.add_argument("--error-clips", action="store_true",
                    help="pre-cut +/- replay MP4 clips for every marked error into error_clips/")
-    p.add_argument("--clip-pre", type=float, default=3.0, metavar="SEC",
-                   help="seconds before each error in replay clips (default: 3.0)")
+    p.add_argument("--clip-pre", "--pre-pad", dest="clip_pre", type=float, default=None, metavar="SEC",
+                   help="seconds before each error in replay clips (default: 3.0 legacy / 2.0 chart_attach)")
     p.add_argument("--clip-post", type=float, default=3.0, metavar="SEC",
-                   help="seconds after each error in replay clips (default: 3.0)")
+                   help="seconds after each error in legacy VLM replay clips (default: 3.0)")
+    p.add_argument("--attach-chart", type=Path, default=None, metavar="MANIFEST",
+                   help="TennisError Job 1: attach an external charted-error manifest (JSON/CSV), bypassing VLM")
+    p.add_argument("--full-quality", action="store_true",
+                   help="cut native-resolution, uncropped H.264/AAC CRF-18 error clips")
+    p.add_argument("--clip-crf", type=int, default=18, metavar="CRF",
+                   help="x264 CRF for --full-quality clips (default: 18)")
+    p.add_argument("--clip-codec", default="libx264", metavar="CODEC",
+                   help="video encoder for --full-quality clips (default: libx264; macOS: h264_videotoolbox)")
+    p.add_argument("--clip-post-result", "--post-pad", dest="clip_post_result", type=float, default=None, metavar="SEC",
+                   help="seconds to hold after bounce/net result in --attach-chart clips (default: 1.5)")
+    p.add_argument("--clip-flight", type=float, default=None, metavar="SEC",
+                   help="fallback ball-flight seconds when t_result_s is omitted (default: 1.8)")
+    dl_group = p.add_mutually_exclusive_group()
+    dl_group.add_argument("--allow-clip-download", "--allow-download", dest="allow_clip_download",
+                          action="store_true", default=False,
+                          help="allow clip file downloads in report/UI (default: report-only playback)")
+    dl_group.add_argument("--no-download", dest="allow_clip_download",
+                          action="store_false",
+                          help="disallow clip file downloads (report-only playback, default)")
+    p.add_argument("--gpu-track", action="store_true",
+                   help="TennisError Job 2: run GPU ball/court/player tracking after chart attach")
+    p.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default="auto",
+                   help="compute device for --gpu-track (default: auto)")
+    p.add_argument("--tracked-shirt", default=None, metavar="COLOR",
+                   help="tracked player shirt color override (required/used for CSV manifests)")
+    p.add_argument("--tracked-hand", choices=("left", "right"), default=None,
+                   help="tracked player handedness override (left/right)")
+    p.add_argument("--eval-ground-truth", type=Path, default=None, metavar="MANIFEST",
+                   help="run acceptance eval harness against a ground-truth manifest")
     p.add_argument("--max-error-clips", type=int, default=0, metavar="N",
                    help="cap pre-cut error clips (0 = all; highest severity first when capped)")
     p.add_argument("--prefetch", metavar="MODEL", default=None,
@@ -395,11 +703,12 @@ def main(argv: list[str] | None = None) -> int:
         return _replay(args.from_dir)
 
     if args.clips_only:
-        return _clips_only(args.clips_only, args.video, args.clip_pre, args.clip_post,
+        legacy_pre = 3.0 if args.clip_pre is None else args.clip_pre
+        return _clips_only(args.clips_only, args.video, legacy_pre, args.clip_post,
                            max_error_clips=max(0, args.max_error_clips))
 
     if args.video is None:
-        p.error("video is required (or use --from-dir DIR / --clips-only DIR / --prefetch MODEL)")
+        p.error("video is required (or use --from-dir DIR / --clips-only DIR / --attach-chart MANIFEST / --prefetch MODEL)")
 
     if is_url(args.video):
         if args.offline:
@@ -427,6 +736,26 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = args.out or video.with_name(video.stem + "_courtside")
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # TennisError Job 1 short-circuit: bypass segment.py & VLM completely.
+    if args.attach_chart is not None:
+        return _attach_chart(
+            video,
+            args.attach_chart.expanduser().resolve(),
+            out_dir,
+            full_quality=True if (args.full_quality or args.attach_chart is not None) else False,
+            gpu_track=args.gpu_track,
+            pre_shot_s=args.clip_pre,
+            post_result_s=args.clip_post_result,
+            flight_s=args.clip_flight,
+            allow_clip_download=args.allow_clip_download,
+            device=args.device,
+            tracked_shirt=args.tracked_shirt,
+            tracked_hand=args.tracked_hand,
+            clip_crf=args.clip_crf,
+            clip_codec=args.clip_codec,
+            eval_ground_truth=args.eval_ground_truth.expanduser().resolve() if args.eval_ground_truth else None,
+        )
 
     portion_note = ""
     if args.from_ts or args.to_ts:
@@ -768,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
         if error_matrix:
             session_doc["error_matrix"] = error_matrix
         from .clips import ClipCache, build_error_catalog, clamp_pad, select_errors_for_precut
-        pre = clamp_pad(args.clip_pre, 3.0)
+        pre = clamp_pad(3.0 if args.clip_pre is None else args.clip_pre, 3.0)
         post = clamp_pad(args.clip_post, 3.0)
         err_events = build_error_catalog(session_doc, pre_s=pre, post_s=post)
         if err_events:

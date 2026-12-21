@@ -1,0 +1,78 @@
+# Build from the REPO ROOT, not from api/:
+#   docker build -f api/Dockerfile.gpu -t courtside-gpu-worker .
+#
+# Dedicated GPU worker image for TennisError Job 2 (SOW §10) tracking jobs:
+#   - Polls Postgres for worker_kind='gpu' jobs (job_type='gpu_track')
+#   - Does NOT require OPENROUTER_API_KEY (ENABLE_VLM=false)
+#   - Installs .[tracking] (ultralytics, onnxruntime, scipy, torch/torchvision)
+#   - Uses CUDA in cloud GPU deployments; locally on Apple Silicon M5 Max,
+#     run courtside/tracking directly with --device auto (selects mps).
+#
+# Optional build args:
+#   CUDA_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04
+#   INSTALL_YOLO_WEIGHTS=false  (set true to bake yolo11n-pose.pt into /opt/courtside)
+#   TRACKNET_WEIGHTS_PATH=/opt/courtside/tracknetv3.onnx  (mount via volume/secret)
+ARG CUDA_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04
+FROM ${CUDA_IMAGE} AS base
+
+ARG INSTALL_YOLO_WEIGHTS=false
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    WORKER_KIND=gpu \
+    ENABLE_VLM=false \
+    ENABLE_GPU_TRACKING=true \
+    COURTSIDE_DEVICE=auto \
+    COURTSIDE_POSE_MODEL=/opt/courtside/yolo11n-pose.pt \
+    COURTSIDE_TRACKNET_WEIGHTS=/opt/courtside/tracknetv3.onnx \
+    YOLO_CONFIG_DIR=/tmp/ultralytics \
+    HF_HOME=/data/hf
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 python3.11-venv python3-pip \
+        ffmpeg libglib2.0-0 libgl1 ca-certificates curl gosu \
+    && ln -sf /usr/bin/python3.11 /usr/local/bin/python \
+    && ln -sf /usr/bin/python3.11 /usr/local/bin/python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /srv
+COPY api/constraints.txt /srv/api/constraints.txt
+ENV PIP_CONSTRAINT=/srv/api/constraints.txt
+
+# Install CUDA-enabled PyTorch wheels before .[tracking] so pip does not pull CPU-only wheels.
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu124 \
+        "torch>=2.4" "torchvision>=0.19"
+
+COPY api/requirements.txt /srv/api/requirements.txt
+RUN pip install --no-cache-dir -r /srv/api/requirements.txt
+
+# Install core courtside + optional [tracking] extra (ball tracking, court geom, player ID, overlays).
+COPY pyproject.toml README.md LICENSE /srv/
+COPY courtside /srv/courtside
+RUN pip install --no-cache-dir '.[tracking]' && \
+    mkdir -p /opt/courtside
+
+# Optional: bake separately licensed YOLO pose weights when explicitly requested.
+RUN case "$INSTALL_YOLO_WEIGHTS" in true|false) ;; *) exit 2 ;; esac && \
+    if [ "$INSTALL_YOLO_WEIGHTS" = true ]; then \
+      curl -fsSL -o /opt/courtside/yolo11n-pose.pt \
+        https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt; \
+    fi
+
+# Copy the API/worker Python package (no GPU libs imported in API process itself).
+COPY api/courtside_api /srv/courtside_api
+
+# Non-root runtime user matching api/Dockerfile UID/GID.
+RUN useradd --create-home --uid 10001 courtside && \
+    mkdir -p /data/work /tmp/ultralytics /data/hf && \
+    chown -R courtside:courtside /data /tmp/ultralytics /opt/courtside
+
+COPY api/scripts/entrypoint.sh /usr/local/bin/courtside-entrypoint
+RUN chmod 755 /usr/local/bin/courtside-entrypoint
+ENTRYPOINT ["courtside-entrypoint"]
+
+USER courtside
+CMD ["python", "-m", "courtside_api.worker"]

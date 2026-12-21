@@ -45,6 +45,7 @@ def sweep() -> int:
     outside the live-store deletion domain and need the documented restore procedure.
     """
     s = settings()
+    auto_clean_source = s.delete_source_after_analysis and not s.retain_source_after_analysis
     with db.conn() as c:
         c.execute("""UPDATE jobs SET deletion_requested_at = now()
             WHERE status IN ('succeeded', 'failed', 'cancelled', 'expired')
@@ -53,8 +54,8 @@ def sweep() -> int:
         ids = [r["id"] for r in c.execute("""SELECT id FROM jobs WHERE
             status IN ('succeeded', 'failed', 'cancelled', 'expired') AND
             ((deletion_requested_at IS NOT NULL AND deleted_at IS NULL) OR
-             (%s AND source_cleaned_at IS NULL))
-            ORDER BY cleanup_attempted_at NULLS FIRST, id LIMIT 25""", (s.delete_source_after_analysis,)).fetchall()]
+             (%s AND source_cleaned_at IS NULL AND NOT COALESCE(retain_source_after_job, false)))
+            ORDER BY cleanup_attempted_at NULLS FIRST, id LIMIT 25""", (auto_clean_source,)).fetchall()]
     done = 0
     for jid in ids:
         try:
@@ -62,10 +63,15 @@ def sweep() -> int:
                 row = c.execute("SELECT * FROM jobs WHERE id = %s FOR UPDATE SKIP LOCKED", (jid,)).fetchone()
                 if not row or row["status"] not in ('succeeded', 'failed', 'cancelled', 'expired'):
                     continue
+                deletion_requested = bool(row["deletion_requested_at"])
+                retain_source = bool(row.get("retain_source_after_job"))
+                if not deletion_requested and (retain_source or not auto_clean_source):
+                    continue
                 aid = row["account_id"]
                 storage.purge_prefix(f"uploads/{aid}/{jid}/")
                 storage.purge_prefix(f"checkpoints/{aid}/{jid}/")
-                if row["deletion_requested_at"]:
+                if deletion_requested:
+                    storage.purge_prefix(f"manifests/{aid}/{jid}/")
                     storage.purge_prefix(f"reports/{aid}/{jid}/")
                     c.execute("""UPDATE jobs SET filename = NULL, request_hash = NULL,
                         session_json = NULL, log_tail = NULL, error = NULL, webhook_url = NULL,
@@ -78,7 +84,7 @@ def sweep() -> int:
                         deleted_at = CASE WHEN deletion_requested_at IS NOT NULL THEN now() ELSE deleted_at END
                         WHERE id = %s""", (jid,))
                     c.execute("INSERT INTO deletion_audit(job_id, action) VALUES (%s, %s)",
-                              (jid, 'deleted' if row["deletion_requested_at"] else 'source_deleted'))
+                              (jid, 'deleted' if deletion_requested else 'source_deleted'))
                     done += 1
         except Exception as e:
             with db.conn() as c:

@@ -311,3 +311,56 @@ attempts by default. Lost responses can produce duplicates. Exhausted or permane
 failures remain recorded; an operator can replay failed events after fixing the
 receiver. Deletion removes pending callbacks, though an in-flight request can
 still arrive. Polling remains necessary for app recovery.
+
+## TennisError extensions (Job 1 `chart_attach` & Job 2 `gpu_track`)
+
+The v1 API remains fully backward compatible with existing `vlm_analyze` jobs
+while adding opt-in routes and fields for TennisError's external-chart clip
+attachment (Job 1, zero VLM/OpenRouter calls) and GPU tracking (Job 2, routed
+to `worker_kind='gpu'` workers).
+
+### Job options and queue routing
+
+Pass `options.job_type` on `POST /v1/jobs/{job_id}/start`:
+
+| Field | Default | Purpose |
+|---|---|---|
+| `job_type` | `"vlm_analyze"` | `"vlm_analyze"` (CPU VLM), `"chart_attach"` (CPU full-quality clips, zero VLM), or `"gpu_track"` (GPU worker tier) |
+| `full_quality` | `false` | Cut native-resolution error clips with no downscaling or auto-cropping (CRF 18) |
+| `allow_clip_download` | server default (`false` for TennisError jobs) | Gate `?download=1` attachment downloads; `false` returns `403` (report-only playback) |
+| `clip_post_result_s` | `null` | Hold duration after ball bounce / net contact (seconds) |
+| `clip_flight_s` | `null` | Fallback ball flight duration when `t_result_s` is unknown (seconds) |
+| `retain_source_after_job` | `false` | Keep the uploaded full-quality source video after completion so follow-up jobs (e.g. `gpu_track`) can run; explicit `DELETE /v1/jobs/{job_id}` still erases everything |
+| `tracked_player` | `null` | `TrackedPlayerProfile` (`player_id`, `shirt_color`, `handedness`, optional opponent profile) |
+| `manifest_key` | `null` | Storage key returned by `POST /v1/jobs/{job_id}/manifest` |
+
+When uploading full-resolution TennisError source video, include
+`"full_quality": true, "job_type": "chart_attach"` (or `"gpu_track"`) on
+`POST /v1/uploads` so oversized-upload guidance instructs callers to use
+multipart upload rather than downscaling to 720p.
+
+### Attach an external charted manifest (`POST /v1/jobs/{job_id}/manifest`)
+
+Upload a `tenniserror.v1` `ChartedMatchManifest` JSON while the job is
+`awaiting_upload`. The endpoint enforces `len(errors) == expected_error_count`
+and rejects duplicate `error_id` values (`422`), stores the immutable manifest
+under `manifests/{account_id}/{job_id}/chart_manifest.json`, and persists
+`options.manifest_key` for the worker.
+
+### Thumbnails, marked evidence clips, and QA reviews
+
+`GET /v1/jobs/{job_id}/clips` includes optional backward-compatible fields on
+each `ErrorClip`:
+
+- `thumbnail_url` / `thumbnail_offset_s`: contact JPEG extracted from the cut MP4 itself
+- `evidence_clip_url`: marked GPU evidence MP4 clip when present (`evidence_clips/{error_id}.mp4`)
+- `qa_status` (`"pending" | "attached" | "needs_review" | "flagged"`), `qa_reasons`, `qa_notes`
+- `download_allowed`: mirrors whether `?download=1` is permitted
+- `tenniserror_taps`: optional 7-tap metadata (uncertain fields stay `value: null`)
+
+New routes:
+
+- `GET /v1/jobs/{job_id}/clips/{clip_id}/thumbnail` — `307` redirect to presigned contact JPEG.
+- `GET /v1/jobs/{job_id}/clips/{clip_id}/evidence` — `307` redirect to presigned evidence MP4; `?download=1` returns `403` when `allow_clip_download` is `false`.
+- `POST /v1/jobs/{job_id}/clips/{clip_id}/qa` — append a reviewer QA decision (`status`, `reasons`, `notes`, `reviewed_by`). Substitution is structurally forbidden (`substituted` is always `false`) and error counts are never altered.
+- `GET /v1/jobs/{job_id}/report/{artifact}` now also serves `chart_manifest.json` and `error_clips_qa.json`.

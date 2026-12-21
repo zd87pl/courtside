@@ -1123,6 +1123,355 @@
         }
       }
     },
+    "/v1/jobs/{job_id}/clips/{clip_id}/thumbnail": {
+      "get": {
+        "tags": [
+          "clips"
+        ],
+        "summary": "Redirect to one signed contact thumbnail JPEG",
+        "description": "Stable route for a clip's contact thumbnail JPEG; 307s to a short-lived signed URL.",
+        "operationId": "get_error_clip_thumbnail_v1_jobs__job_id__clips__clip_id__thumbnail_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "clip_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Clip Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/clips/{clip_id}/evidence": {
+      "get": {
+        "tags": [
+          "clips"
+        ],
+        "summary": "Redirect to one signed marked GPU evidence clip",
+        "description": "Stable route for a marked GPU evidence MP4 clip; gates ?download=1 behind allow_clip_download.",
+        "operationId": "get_error_clip_evidence_v1_jobs__job_id__clips__clip_id__evidence_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "clip_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Clip Id"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Force Content-Disposition: attachment.",
+              "default": false,
+              "title": "Download"
+            },
+            "description": "Force Content-Disposition: attachment."
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/clips/{clip_id}/qa": {
+      "post": {
+        "tags": [
+          "clips"
+        ],
+        "summary": "Record a QA review for one clip without altering error counts",
+        "description": "Update QA status, structured flag reasons, and notes for one error clip.\n\nSubstitution is structurally forbidden (`substituted` is always `false`), and\nrecording a review never changes the job's charted error count.",
+        "operationId": "review_error_clip_qa_v1_jobs__job_id__clips__clip_id__qa_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "clip_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Clip Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClipQAReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClipQAReviewResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/manifest": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Attach an external ChartedMatchManifest JSON to a job",
+        "description": "Validate and store a TennisError ChartedMatchManifest JSON before starting the job.\n\nEnforces `len(errors) == expected_error_count` and unique `error_id` values\nwithout dropping, merging, or modifying any charted rows.",
+        "operationId": "attach_manifest_v1_jobs__job_id__manifest_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "x-courtside-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Courtside-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChartedMatchManifest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachManifestResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs/{job_id}/logs": {
       "get": {
         "tags": [
@@ -1925,6 +2274,440 @@
   },
   "components": {
     "schemas": {
+      "AttachManifestResponse": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "manifest_key": {
+            "type": "string",
+            "title": "Manifest Key"
+          },
+          "match_id": {
+            "type": "string",
+            "title": "Match Id"
+          },
+          "expected_error_count": {
+            "type": "integer",
+            "title": "Expected Error Count"
+          },
+          "errors_count": {
+            "type": "integer",
+            "title": "Errors Count"
+          },
+          "serves_count": {
+            "type": "integer",
+            "title": "Serves Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "manifest_key",
+          "match_id",
+          "expected_error_count",
+          "errors_count"
+        ],
+        "title": "AttachManifestResponse"
+      },
+      "ChartedErrorInput": {
+        "properties": {
+          "error_id": {
+            "type": "string",
+            "title": "Error Id"
+          },
+          "point_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Point Index"
+          },
+          "rally_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rally Index"
+          },
+          "player_id": {
+            "type": "string",
+            "title": "Player Id"
+          },
+          "t_contact_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T Contact S"
+          },
+          "rally_start_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rally Start S"
+          },
+          "rally_end_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rally End S"
+          },
+          "t_result_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T Result S"
+          },
+          "taps": {
+            "$ref": "#/components/schemas/TennisError7Tap"
+          },
+          "source_row_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Row Ref"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error_id",
+          "player_id",
+          "taps"
+        ],
+        "title": "ChartedErrorInput",
+        "description": "One externally charted error row (immutable ID and tap specification)."
+      },
+      "ChartedMatchManifest": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "tenniserror.v1",
+            "title": "Schema Version",
+            "default": "tenniserror.v1"
+          },
+          "match_id": {
+            "type": "string",
+            "title": "Match Id"
+          },
+          "video_filename": {
+            "type": "string",
+            "title": "Video Filename"
+          },
+          "video_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Video Sha256"
+          },
+          "tracked_player": {
+            "$ref": "#/components/schemas/TrackedPlayerProfile"
+          },
+          "expected_error_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Expected Error Count"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/ChartedErrorInput"
+            },
+            "type": "array",
+            "title": "Errors"
+          },
+          "serves": {
+            "items": {
+              "$ref": "#/components/schemas/TennisErrorServeRow"
+            },
+            "type": "array",
+            "title": "Serves"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "match_id",
+          "video_filename",
+          "tracked_player",
+          "expected_error_count",
+          "errors"
+        ],
+        "title": "ChartedMatchManifest",
+        "description": "Immutable manifest for a charted match (``schema_version='tenniserror.v1'``)."
+      },
+      "ClipQARecord": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "attached",
+              "needs_review",
+              "flagged"
+            ],
+            "title": "Status",
+            "default": "pending"
+          },
+          "reasons": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "timestamp_missing",
+                "timestamp_out_of_range",
+                "source_video_missing",
+                "ffmpeg_cut_failed",
+                "thumbnail_extraction_failed",
+                "wrong_player",
+                "wrong_wing",
+                "wrong_shot_type",
+                "contact_not_visible",
+                "result_not_visible",
+                "ball_occluded_at_result",
+                "multiple_errors_ambiguous",
+                "chart_video_mismatch",
+                "other"
+              ]
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "notes": {
+            "type": "string",
+            "title": "Notes",
+            "default": ""
+          },
+          "automated_checks": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Automated Checks"
+          },
+          "reviewed_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed By"
+          },
+          "reviewed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed At"
+          },
+          "substituted": {
+            "type": "boolean",
+            "const": false,
+            "title": "Substituted",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ClipQARecord",
+        "description": "Per-clip QA status record with structural anti-substitution invariant."
+      },
+      "ClipQAReviewRequest": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "attached",
+              "needs_review",
+              "flagged"
+            ],
+            "title": "Status"
+          },
+          "reasons": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "timestamp_missing",
+                "timestamp_out_of_range",
+                "source_video_missing",
+                "ffmpeg_cut_failed",
+                "thumbnail_extraction_failed",
+                "wrong_player",
+                "wrong_wing",
+                "wrong_shot_type",
+                "contact_not_visible",
+                "result_not_visible",
+                "ball_occluded_at_result",
+                "multiple_errors_ambiguous",
+                "chart_video_mismatch",
+                "other"
+              ]
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Notes",
+            "default": ""
+          },
+          "reviewed_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed By"
+          },
+          "substituted": {
+            "type": "boolean",
+            "const": false,
+            "title": "Substituted",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ClipQAReviewRequest",
+        "description": "Reviewer QA update for one error clip. Substitution is structurally forbidden."
+      },
+      "ClipQAReviewResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "clip_id": {
+            "type": "string",
+            "title": "Clip Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "attached",
+              "needs_review",
+              "flagged"
+            ],
+            "title": "Status"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "notes": {
+            "type": "string",
+            "title": "Notes",
+            "default": ""
+          },
+          "reviewed_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed By"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Reviewed At"
+          },
+          "substituted": {
+            "type": "boolean",
+            "const": false,
+            "title": "Substituted",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "job_id",
+          "clip_id",
+          "status",
+          "reviewed_at"
+        ],
+        "title": "ClipQAReviewResponse"
+      },
       "CompleteUploadRequest": {
         "properties": {
           "parts": {
@@ -2032,6 +2815,23 @@
             "title": "Multipart",
             "description": "Resumable chunked upload. Strongly recommended on cellular.",
             "default": false
+          },
+          "full_quality": {
+            "type": "boolean",
+            "title": "Full Quality",
+            "description": "Set true when uploading full-resolution footage for chart_attach or gpu_track.",
+            "default": false
+          },
+          "job_type": {
+            "type": "string",
+            "enum": [
+              "vlm_analyze",
+              "chart_attach",
+              "gpu_track"
+            ],
+            "title": "Job Type",
+            "description": "Intended job type for upload validation messaging.",
+            "default": "vlm_analyze"
           }
         },
         "additionalProperties": false,
@@ -2407,6 +3207,97 @@
             ],
             "title": "Expires At",
             "description": "UTC timestamp when clip_url expires; call GET /v1/jobs/{job_id}/clips again to refresh."
+          },
+          "thumbnail_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thumbnail Url",
+            "description": "Short-lived presigned storage URL for the contact thumbnail JPEG extracted from the cut clip."
+          },
+          "thumbnail_offset_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thumbnail Offset S",
+            "description": "Seconds from the start of the clip where the thumbnail still was extracted."
+          },
+          "evidence_clip_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Clip Url",
+            "description": "Short-lived presigned storage URL for the marked GPU evidence MP4 clip (when available)."
+          },
+          "qa_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "attached",
+                  "needs_review",
+                  "flagged"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qa Status",
+            "description": "Clip QA status ('pending' | 'attached' | 'needs_review' | 'flagged')."
+          },
+          "qa_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Qa Reasons",
+            "description": "Structured flag reason codes explaining why a clip is flagged or needs review."
+          },
+          "qa_notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qa Notes",
+            "description": "Reviewer notes on this clip."
+          },
+          "download_allowed": {
+            "type": "boolean",
+            "title": "Download Allowed",
+            "description": "Whether ?download=1 attachment downloads are permitted for this clip.",
+            "default": false
+          },
+          "tenniserror_taps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TennisError7Tap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional TennisError 7-tap metadata (uncertain fields stay value=None)."
           }
         },
         "type": "object",
@@ -2896,6 +3787,92 @@
             ],
             "title": "To Ts",
             "description": "Analyze up to this timestamp."
+          },
+          "job_type": {
+            "type": "string",
+            "enum": [
+              "vlm_analyze",
+              "chart_attach",
+              "gpu_track"
+            ],
+            "title": "Job Type",
+            "description": "Pipeline mode: 'vlm_analyze' (default VLM), 'chart_attach' (Job 1 full-quality clips, zero VLM), or 'gpu_track' (Job 2 GPU tracking).",
+            "default": "vlm_analyze"
+          },
+          "full_quality": {
+            "type": "boolean",
+            "title": "Full Quality",
+            "description": "Cut native-resolution error clips with no downscaling or auto-cropping (CRF 18).",
+            "default": false
+          },
+          "allow_clip_download": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Clip Download",
+            "description": "Allow ?download=1 attachment downloads on clips. Defaults to server ALLOW_CLIP_DOWNLOAD_DEFAULT (False) for TennisError jobs."
+          },
+          "clip_post_result_s": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 10.0,
+                "minimum": 0.2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Post Result S",
+            "description": "Optional hold duration after bounce / net contact (seconds)."
+          },
+          "clip_flight_s": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 10.0,
+                "minimum": 0.2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Flight S",
+            "description": "Optional fallback ball flight time when t_result_s is unknown (seconds)."
+          },
+          "retain_source_after_job": {
+            "type": "boolean",
+            "title": "Retain Source After Job",
+            "description": "Keep the uploaded full-quality source video after completion so follow-up jobs (e.g. GPU tracking) can run.",
+            "default": false
+          },
+          "tracked_player": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrackedPlayerProfile"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional tracked-player identity profile (shirt color + handedness)."
+          },
+          "manifest_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Key",
+            "description": "Optional storage key for an attached ChartedMatchManifest JSON."
           }
         },
         "additionalProperties": false,
@@ -3127,6 +4104,685 @@
         ],
         "title": "LogResponse"
       },
+      "MeasuredValue_Literal_1__2__3__4__5__": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal[1, 2, 3, 4, 5]]"
+      },
+      "MeasuredValue_Literal__A____B____C___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "A",
+                  "B",
+                  "C"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['A', 'B', 'C']]"
+      },
+      "MeasuredValue_Literal__FH____BH___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "FH",
+                  "BH"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['FH', 'BH']]"
+      },
+      "MeasuredValue_Literal__T____body____wide___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "T",
+                  "body",
+                  "wide"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['T', 'body', 'wide']]"
+      },
+      "MeasuredValue_Literal__ad____deuce___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ad",
+                  "deuce"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['ad', 'deuce']]"
+      },
+      "MeasuredValue_Literal__easy____normal____difficult___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "easy",
+                  "normal",
+                  "difficult"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['easy', 'normal', 'difficult']]"
+      },
+      "MeasuredValue_Literal__left____center____right___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "left",
+                  "center",
+                  "right"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['left', 'center', 'right']]"
+      },
+      "MeasuredValue_Literal__wide____long____net___": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "wide",
+                  "long",
+                  "net"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[Literal['wide', 'long', 'net']]"
+      },
+      "MeasuredValue_bool_": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "title": "Uncertain",
+            "default": true
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "evidence_frame_idx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Frame Idx"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "MeasuredValue[bool]"
+      },
       "PartUrl": {
         "properties": {
           "part_number": {
@@ -3167,6 +4823,247 @@
         "additionalProperties": false,
         "type": "object",
         "title": "StartJobRequest"
+      },
+      "TennisError7Tap": {
+        "properties": {
+          "ball_received": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal__easy____normal____difficult___"
+          },
+          "court_zone": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal_1__2__3__4__5__"
+          },
+          "runway": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal__A____B____C___"
+          },
+          "runway_side": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasuredValue_Literal__left____center____right___"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wing": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal__FH____BH___"
+          },
+          "strike_zone": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal_1__2__3__4__5__"
+          },
+          "return_of_serve": {
+            "$ref": "#/components/schemas/MeasuredValue_bool_"
+          },
+          "result": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal__wide____long____net___"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ball_received",
+          "court_zone",
+          "runway",
+          "wing",
+          "strike_zone",
+          "return_of_serve",
+          "result"
+        ],
+        "title": "TennisError7Tap",
+        "description": "Preface p.3 \u2014 exact 7 taps. Uncertain measurements stay ``value=None``."
+      },
+      "TennisErrorServeRow": {
+        "properties": {
+          "serve_id": {
+            "type": "string",
+            "title": "Serve Id"
+          },
+          "point_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Point Index"
+          },
+          "player_id": {
+            "type": "string",
+            "title": "Player Id"
+          },
+          "t_s": {
+            "type": "number",
+            "title": "T S"
+          },
+          "serve_number": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ],
+            "title": "Serve Number"
+          },
+          "court": {
+            "$ref": "#/components/schemas/MeasuredValue_Literal__ad____deuce___"
+          },
+          "missed": {
+            "$ref": "#/components/schemas/MeasuredValue_bool_"
+          },
+          "intended_direction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasuredValue_Literal__T____body____wide___"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "double_fault": {
+            "type": "boolean",
+            "title": "Double Fault",
+            "default": false
+          },
+          "first_serve_fault_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Serve Fault Ref"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "manual_chart",
+              "external_analysis",
+              "gpu_cv",
+              "vlm_legacy"
+            ],
+            "title": "Source"
+          },
+          "clip_qa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClipQARecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "serve_id",
+          "player_id",
+          "t_s",
+          "serve_number",
+          "court",
+          "missed",
+          "source"
+        ],
+        "title": "TennisErrorServeRow",
+        "description": "Serve tracking row, strictly separate from ``TennisError7Tap``."
+      },
+      "TrackedPlayerProfile": {
+        "properties": {
+          "player_id": {
+            "type": "string",
+            "title": "Player Id"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "shirt_color": {
+            "type": "string",
+            "title": "Shirt Color"
+          },
+          "shirt_color_hsv_range": {
+            "anyOf": [
+              {
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "type": "array",
+                  "maxItems": 3,
+                  "minItems": 3
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shirt Color Hsv Range"
+          },
+          "handedness": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right"
+            ],
+            "title": "Handedness"
+          },
+          "opponent_shirt_color": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opponent Shirt Color"
+          },
+          "opponent_handedness": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "left",
+                  "right"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opponent Handedness"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "player_id",
+          "shirt_color",
+          "handedness"
+        ],
+        "title": "TrackedPlayerProfile",
+        "description": "Match-scoped player identity profile (independent of near/far end)."
       },
       "UploadedPart": {
         "properties": {
