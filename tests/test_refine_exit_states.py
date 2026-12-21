@@ -27,3 +27,11 @@ def test_extrapolated_exit_after_fast_flight():
     seq = [_o(0, "observed", 300, 300), _o(1, "observed", 200, 250)] + [_o(i, "lost") for i in range(2, 8)]
     out = refine_exit_states(seq, 1920, 1080)
     assert out[2].state == "lost" and out[4].state == "out_of_frame" and out[7].state == "out_of_frame"
+
+
+def test_mid_frame_predicted_out_becomes_occluded():
+    from courtside.tracking.ball_tracker import BallObservation, refine_exit_states
+    obs = [BallObservation(frame_idx=i, t_s=i / 30, x_px=900.0 + 3 * i, y_px=500.0 + 2 * i, confidence=0.9, state="observed") for i in range(6)]
+    obs += [BallObservation(frame_idx=i, t_s=i / 30, x_px=None, y_px=None, confidence=0.0, state="out_of_frame") for i in range(6, 12)]
+    out = refine_exit_states(obs, 1920, 1080)
+    assert all(o.state == "occluded" for o in out[6:])

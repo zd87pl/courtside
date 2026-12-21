@@ -928,12 +928,15 @@ def refine_exit_states(
         near_edge = False
         if prev is not None:
             x, y = float(prev.x_px), float(prev.y_px)  # type: ignore[arg-type]
-            near_edge = (
-                x < edge_margin_px or y < edge_margin_px
-                or x > frame_w - edge_margin_px or y > frame_h - edge_margin_px
-            )
-        predicted_out = any(obs[k].state == "out_of_frame" for k in range(i, j))
-        exit_from = i if (near_edge or (prev is not None and predicted_out)) else None
+            mx = max(edge_margin_px, 0.09 * frame_w)
+            my = max(edge_margin_px, 0.09 * frame_h)
+            near_edge = x < mx or y < my or x > frame_w - mx or y > frame_h - my
+        # Never trust a mid-frame "out_of_frame" guess: only an edge-adjacent last
+        # observation or a velocity vector that leaves the frame qualifies.
+        for k in range(i, j):
+            if obs[k].state == "out_of_frame":
+                obs[k] = _strip(obs[k], "occluded")
+        exit_from = i if near_edge else None
         if exit_from is None and prev is not None and i >= 2 and obs[i - 2].state == "observed":
             # Ballistic extrapolation from the last two observations: if the ball
             # would leave the frame before the gap ends, label from that frame on.
@@ -942,7 +945,7 @@ def refine_exit_states(
             vy = float(prev.y_px) - float(pp.y_px)  # type: ignore[arg-type]
             if _math.hypot(vx, vy) >= 6.0:
                 x, y = float(prev.x_px), float(prev.y_px)  # type: ignore[arg-type]
-                for k in range(i, j):
+                for k in range(i, min(j, i + 8)):
                     x += vx
                     y += vy
                     if x < 0 or y < 0 or x >= frame_w or y >= frame_h:

@@ -870,7 +870,10 @@ def draw_evidence_frame(
                 _draw_player_overlay(img, p, scale, hud_h)
 
     # 4) Fading ball trajectory trail ONLY across consecutive observed frames
-    _draw_ball_trail(img, obs_by_idx, frame_idx, trail_len, scale)
+    # Trail is drawn only on frames where the ball is observed, so the HUD
+    # state pill and the on-ball graphics can never disagree.
+    if cur_obs is not None and cur_obs.state == "observed" and _is_finite_point(cur_obs.x_px, cur_obs.y_px):
+        _draw_ball_trail(img, obs_by_idx, frame_idx, trail_len, scale)
 
     # 5) HIT / BOUNCE / NET markers
     if bounce_events:
