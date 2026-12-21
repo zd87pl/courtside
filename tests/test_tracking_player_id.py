@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import cv2
+
+from courtside.pose import L_HIP, L_SHO, L_WRI, R_HIP, R_SHO, R_WRI
+
 import pytest
 
 import numpy as np
@@ -363,3 +369,310 @@ def test_run_gpu_tracking_enforces_complete_singles_player_id(tmp_path):
     assert exc.value.code == "incomplete_player_identification"
     assert "shorts" in exc.value.missing_fields
     assert "opponent.headwear" in exc.value.missing_fields
+
+
+def test_resolve_pose_model_path_precedence_and_autodiscovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import courtside.tracking.player_id as pid_mod
+    from courtside.tracking import resolve_pose_model_path
+
+    monkeypatch.delenv("COURTSIDE_POSE_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pid_mod, "_REPO_ROOT", tmp_path)
+
+    # Absent everywhere -> None
+    assert resolve_pose_model_path(None) is None
+
+    # 3) Local auto-discovery in weights/yolo11n-pose.pt
+    auto_file = tmp_path / "weights" / "yolo11n-pose.pt"
+    auto_file.parent.mkdir(parents=True)
+    auto_file.write_bytes(b"auto")
+    assert resolve_pose_model_path(None) == Path("weights/yolo11n-pose.pt")
+
+    # 2) COURTSIDE_POSE_MODEL env var overrides auto-discovery
+    env_file = tmp_path / "env-pose.pt"
+    env_file.write_bytes(b"env")
+    monkeypatch.setenv("COURTSIDE_POSE_MODEL", str(env_file))
+    assert resolve_pose_model_path(None) == env_file
+
+    # 1) Explicit model_path overrides env var
+    explicit_file = tmp_path / "explicit-pose.pt"
+    explicit_file.write_bytes(b"explicit")
+    assert resolve_pose_model_path(explicit_file) == explicit_file
+
+
+def test_detect_court_players_auto_download_and_opt_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sys
+    import types
+    import courtside.tracking.player_id as pid_mod
+    from courtside.tracking import detect_court_players
+
+    monkeypatch.delenv("COURTSIDE_POSE_MODEL", raising=False)
+    monkeypatch.delenv("COURTSIDE_OFFLINE", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("COURTSIDE_POSE_AUTO_DOWNLOAD", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pid_mod, "_REPO_ROOT", tmp_path)
+
+    loaded_targets: list[str] = []
+
+    class _FakeYOLO:
+        def __init__(self, target: str):
+            loaded_targets.append(target)
+
+        def predict(self, frame, **kwargs):
+            return []
+
+    fake_mod = types.ModuleType("ultralytics")
+    fake_mod.YOLO = _FakeYOLO  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ultralytics", fake_mod)
+
+    frames = [np.zeros((240, 320, 3), dtype=np.uint8)]
+
+    # Opt-out via allow_download=False -> never invokes YOLO download
+    assert detect_court_players(frames, allow_download=False) == []
+    assert loaded_targets == []
+
+    # Opt-out via COURTSIDE_POSE_AUTO_DOWNLOAD=0
+    monkeypatch.setenv("COURTSIDE_POSE_AUTO_DOWNLOAD", "0")
+    assert detect_court_players(frames) == []
+    assert loaded_targets == []
+
+    # Default auto-download targets <repo>/weights/yolo11n-pose.pt
+    monkeypatch.delenv("COURTSIDE_POSE_AUTO_DOWNLOAD", raising=False)
+    assert detect_court_players(frames) == []
+    assert len(loaded_targets) == 1
+    assert Path(loaded_targets[0]) == tmp_path / "weights" / "yolo11n-pose.pt"
+
+
+def test_select_contact_pose_exact_nearest_and_uncertain():
+    from courtside.tracking import PlayerTrackObservation, select_contact_pose
+
+    k = np.zeros((17, 3), dtype=np.float32)
+    k[:, 2] = 0.9
+
+    obs_tracked_f12 = PlayerTrackObservation(
+        frame_idx=12,
+        t_s=0.4,
+        track_id=1,
+        bbox=(100.0, 100.0, 180.0, 260.0),
+        kpts=k,
+        player_id="p1",
+        role="tracked",
+        confidence=0.92,
+        uncertain=False,
+        reason="multi_region_match",
+    )
+    obs_opponent_f10 = PlayerTrackObservation(
+        frame_idx=10,
+        t_s=0.33,
+        track_id=2,
+        bbox=(300.0, 100.0, 380.0, 260.0),
+        kpts=k,
+        player_id="opp",
+        role="opponent",
+        confidence=0.90,
+        uncertain=False,
+        reason="multi_region_match",
+    )
+
+    # Nearest tracked frame within max_frame_delta=3 is selected (never opponent!)
+    pose, meta = select_contact_pose([obs_opponent_f10, obs_tracked_f12], contact_idx=10, max_frame_delta=3)
+    assert pose is not None
+    assert meta["available"] is True
+    assert meta["frame_idx"] == 12
+    assert meta["frame_delta"] == 2
+    assert meta["reason"] == "matched_tracked_player_nearest_frame"
+
+    # Out of window -> None
+    pose_far, meta_far = select_contact_pose([obs_tracked_f12], contact_idx=20, max_frame_delta=3)
+    assert pose_far is None
+    assert meta_far["available"] is False
+    assert meta_far["reason"] == "tracked_player_not_detected_near_contact"
+
+    # Uncertain identity -> strictly None with uncertainty reason
+    obs_uncertain = PlayerTrackObservation(
+        frame_idx=10,
+        t_s=0.33,
+        track_id=1,
+        bbox=(100.0, 100.0, 180.0, 260.0),
+        kpts=k,
+        player_id=None,
+        role="uncertain",
+        confidence=0.35,
+        uncertain=True,
+        reason="conflicting_outfit_ambiguous",
+    )
+    pose_u, meta_u = select_contact_pose([obs_uncertain], contact_idx=10)
+    assert pose_u is None
+    assert meta_u["available"] is False
+    assert meta_u["reason"] == "player_identity_uncertain:conflicting_outfit_ambiguous"
+
+
+def _write_synthetic_player_clip(
+    clip_path: Path,
+    *,
+    p1_shirt_bgr: tuple[int, int, int],
+    p1_shorts_bgr: tuple[int, int, int],
+    p2_shirt_bgr: tuple[int, int, int],
+    p2_shorts_bgr: tuple[int, int, int],
+    n_frames: int = 12,
+    fps: float = 10.0,
+) -> None:
+    clip_path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = 640, 360
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(clip_path), fourcc, fps, (w, h))
+    assert writer.isOpened()
+    for _ in range(n_frames):
+        frame = np.full((h, w, 3), (60, 110, 60), dtype=np.uint8)
+        # Player 1 (near, x=140..220): shirt y=150..210, shorts y=210..260
+        frame[150:210, 140:220] = p1_shirt_bgr
+        frame[210:260, 140:220] = p1_shorts_bgr
+        # Player 2 (far, x=420..500): shirt y=150..210, shorts y=210..260
+        frame[150:210, 420:500] = p2_shirt_bgr
+        frame[210:260, 420:500] = p2_shorts_bgr
+        writer.write(frame)
+    writer.release()
+
+
+def _make_player_kpts(cx: float, *, facing_camera: bool = False) -> np.ndarray:
+    k = np.zeros((17, 3), dtype=np.float32)
+    k[0] = [cx, 125.0, 0.95]  # nose
+    if facing_camera:
+        k[L_SHO] = [cx + 22.0, 155.0, 0.95]
+        k[R_SHO] = [cx - 22.0, 155.0, 0.95]
+        k[L_HIP] = [cx + 18.0, 212.0, 0.95]
+        k[R_HIP] = [cx - 18.0, 212.0, 0.95]
+    else:
+        k[L_SHO] = [cx - 22.0, 155.0, 0.95]
+        k[R_SHO] = [cx + 22.0, 155.0, 0.95]
+        k[L_HIP] = [cx - 18.0, 212.0, 0.95]
+        k[R_HIP] = [cx + 18.0, 212.0, 0.95]
+    k[L_WRI] = [cx - 30.0, 195.0, 0.90]
+    k[R_WRI] = [cx + 35.0, 185.0, 0.90]
+    k[13] = [cx - 16.0, 260.0, 0.95]  # L_KNE
+    k[14] = [cx + 16.0, 260.0, 0.95]  # R_KNE
+    k[15] = [cx - 16.0, 305.0, 0.95]  # L_ANK
+    k[16] = [cx + 16.0, 305.0, 0.95]  # R_ANK
+    return k
+
+
+def test_run_gpu_tracking_wires_contact_pose_and_honesty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    from courtside.tenniserror_schema import (
+        ChartedErrorInput,
+        ChartedMatchManifest,
+        TennisError7Tap,
+        make_measured,
+    )
+    from courtside.tracking import run_gpu_tracking
+    from courtside.tracking.ball_tracker import CallableBallBackend
+
+    taps = TennisError7Tap(
+        ball_received=make_measured(None, source="manual_chart"),
+        court_zone=make_measured(None, source="manual_chart"),
+        runway=make_measured(None, source="manual_chart"),
+        wing=make_measured(None, source="manual_chart"),
+        strike_zone=make_measured(None, source="manual_chart"),
+        return_of_serve=make_measured(None, source="manual_chart"),
+        result=make_measured(None, source="manual_chart"),
+    )
+    manifest = ChartedMatchManifest(
+        match_id="m_pose",
+        video_filename="match.mp4",
+        tracked_player=TrackedPlayerProfile(
+            player_id="p1",
+            player_name="Alex Rivera",
+            shirt_color="red",
+            shorts_color="white",
+            headwear="no hat",
+            handedness="right",
+            opponent_shirt_color="blue",
+            opponent_headwear="no hat",
+        ),
+        expected_error_count=1,
+        errors=[ChartedErrorInput(error_id="err_01", player_id="p1", t_contact_s=5.0, taps=taps)],
+    )
+
+    k1 = _make_player_kpts(180.0, facing_camera=False)
+    k2 = _make_player_kpts(460.0, facing_camera=True)
+
+    def _fake_detect(frames, **kwargs):
+        dets: list[PersonDetection] = []
+        for idx in range(len(frames)):
+            dets.append(
+                PersonDetection(
+                    frame_idx=idx,
+                    t_s=idx / 10.0,
+                    bbox=(135.0, 110.0, 225.0, 310.0),
+                    confidence=0.95,
+                    kpts=k1,
+                    track_id=1,
+                )
+            )
+            dets.append(
+                PersonDetection(
+                    frame_idx=idx,
+                    t_s=idx / 10.0,
+                    bbox=(415.0, 110.0, 505.0, 310.0),
+                    confidence=0.95,
+                    kpts=k2,
+                    track_id=2,
+                )
+            )
+        return dets
+
+    monkeypatch.setattr("courtside.tracking.detect_court_players", _fake_detect)
+
+    # Ball clearly on Player 1's right side (x=245 vs cx=180) at torso height (y=185) -> right-handed FH + valid strike_zone
+    ball_backend = CallableBallBackend(lambda frames, idx: [(245.0, 185.0, 0.92)])
+
+    # Case A: Distinct outfits (red/white vs blue/black) -> real contact_pose wired into build_7tap_measurement
+    out_ok = tmp_path / "out_ok"
+    _write_synthetic_player_clip(
+        out_ok / "error_clips" / "err_01.mp4",
+        p1_shirt_bgr=(25, 25, 225),   # red
+        p1_shorts_bgr=(235, 235, 235),  # white
+        p2_shirt_bgr=(225, 70, 25),   # blue
+        p2_shorts_bgr=(25, 25, 25),   # black
+    )
+    run_gpu_tracking(
+        manifest,
+        tmp_path / "match.mp4",
+        out_ok,
+        device="cpu",
+        ball_backend=ball_backend,
+        pre_shot_s=0.5,
+    )
+    doc_ok = json.loads((out_ok / "tracking" / "err_01.json").read_text())
+    assert doc_ok["contact_pose"]["available"] is True
+    assert doc_ok["contact_pose"]["player_id"] == "p1"
+    assert doc_ok["measured_taps"]["wing"]["value"] == "FH"
+    assert doc_ok["measured_taps"]["wing"]["uncertain"] is False
+    assert doc_ok["measured_taps"]["strike_zone"]["value"] in (1, 2, 3, 4, 5)
+    assert doc_ok["measured_taps"]["strike_zone"]["uncertain"] is False
+
+    # Case B: Identical ambiguous outfits (both red/white) -> IdentityMatcher marks uncertain -> contact_pose stays None
+    out_ambig = tmp_path / "out_ambig"
+    _write_synthetic_player_clip(
+        out_ambig / "error_clips" / "err_01.mp4",
+        p1_shirt_bgr=(25, 25, 225),
+        p1_shorts_bgr=(235, 235, 235),
+        p2_shirt_bgr=(25, 25, 225),
+        p2_shorts_bgr=(235, 235, 235),
+    )
+    run_gpu_tracking(
+        manifest,
+        tmp_path / "match.mp4",
+        out_ambig,
+        device="cpu",
+        ball_backend=ball_backend,
+        pre_shot_s=0.5,
+    )
+    doc_ambig = json.loads((out_ambig / "tracking" / "err_01.json").read_text())
+    assert doc_ambig["contact_pose"]["available"] is False
+    assert "player_identity_uncertain" in doc_ambig["contact_pose"]["reason"]
+    assert doc_ambig["measured_taps"]["wing"]["value"] is None
+    assert doc_ambig["measured_taps"]["wing"]["uncertain"] is True
+    assert doc_ambig["measured_taps"]["strike_zone"]["value"] is None
+    assert doc_ambig["measured_taps"]["strike_zone"]["uncertain"] is True

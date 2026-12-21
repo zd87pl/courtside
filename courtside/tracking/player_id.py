@@ -18,7 +18,9 @@ Honesty / conflict rule:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import cv2
@@ -1138,24 +1140,97 @@ def smooth_person_detections(
     return out
 
 
-def _resolve_local_pose_weights(model_path: str | Path | None = None) -> Path | None:
-    """Return an existing local YOLO pose/person weight file without triggering downloads."""
-    from pathlib import Path as _Path
+ENV_POSE_MODEL = "COURTSIDE_POSE_MODEL"
+ENV_POSE_AUTO_DOWNLOAD = "COURTSIDE_POSE_AUTO_DOWNLOAD"
+DEFAULT_POSE_MODEL_NAME = "yolo11n-pose.pt"
+DEFAULT_POSE_WEIGHTS_PATH = Path("weights/yolo11n-pose.pt")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
-    candidates: list[_Path] = []
-    if model_path is not None:
-        candidates.append(_Path(model_path))
-    repo_root = _Path(__file__).resolve().parents[2]
+
+def _pose_auto_download_enabled(allow_download: bool | None) -> bool:
+    if allow_download is not None:
+        return bool(allow_download)
+    if os.environ.get("COURTSIDE_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.environ.get(ENV_POSE_AUTO_DOWNLOAD, "").strip().lower() in ("0", "false", "no"):
+        return False
+    return True
+
+
+def resolve_pose_model_path(model_path: str | Path | None = None) -> Path | None:
+    """Resolve an existing local YOLO pose/person weight file with explicit precedence:
+
+    1. explicit model_path argument (if it points to an existing file)
+    2. COURTSIDE_POSE_MODEL environment variable (if it points to an existing file)
+    3. local auto-discovery in CWD, repo root, and /opt/courtside
+       (weights/yolo11n-pose.pt, yolo11n-pose.pt, and fallback yolo11n.pt)
+    """
+    candidates: list[Path] = []
+    if model_path is not None and str(model_path).strip():
+        candidates.append(Path(model_path).expanduser())
+
+    env_val = os.environ.get(ENV_POSE_MODEL, "").strip()
+    if env_val:
+        candidates.append(Path(env_val).expanduser())
+
+    default_rel = Path(DEFAULT_POSE_WEIGHTS_PATH)
     candidates.extend([
-        repo_root / "yolo11n-pose.pt",
-        repo_root / "weights" / "yolo11n-pose.pt",
-        repo_root / "yolo11n.pt",
-        repo_root / "weights" / "yolo11n.pt",
+        default_rel,
+        Path(DEFAULT_POSE_MODEL_NAME),
+        _REPO_ROOT / default_rel,
+        _REPO_ROOT / DEFAULT_POSE_MODEL_NAME,
+        Path("/opt/courtside") / DEFAULT_POSE_MODEL_NAME,
+        Path("weights/yolo11n.pt"),
+        Path("yolo11n.pt"),
+        _REPO_ROOT / "weights" / "yolo11n.pt",
+        _REPO_ROOT / "yolo11n.pt",
     ])
+
+    seen: set[str] = set()
     for c in candidates:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
         if c.is_file():
             return c
     return None
+
+
+_resolve_local_pose_weights = resolve_pose_model_path
+
+
+def _pose_download_target(model_path: str | Path | None = None) -> str:
+    """Choose the Ultralytics model target for first-run auto-download.
+
+    Prefers storing yolo11n-pose.pt under <repo>/weights/ when writable
+    so the working directory stays clean and subsequent runs find it locally.
+    """
+    raw: str = ""
+    if model_path is not None and str(model_path).strip():
+        raw = str(model_path).strip()
+    else:
+        raw = os.environ.get(ENV_POSE_MODEL, "").strip()
+
+    bare_name = Path(raw).name if raw and Path(raw).name == raw else DEFAULT_POSE_MODEL_NAME
+    if raw and Path(raw).name != raw:
+        target = Path(raw).expanduser()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return str(target)
+        except OSError:
+            return bare_name
+
+    weights_dir = _REPO_ROOT / "weights"
+    try:
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        if os.access(weights_dir, os.W_OK):
+            return str(weights_dir / bare_name)
+    except OSError:
+        pass
+    return bare_name
 
 
 def detect_court_players(
@@ -1167,23 +1242,36 @@ def detect_court_players(
     conf_thresh: float = 0.25,
     smooth_alpha: float = 0.45,
     device: str | None = None,
+    allow_download: bool | None = None,
 ) -> list[PersonDetection]:
     """Detect and temporally track up to two active singles players (near + far).
 
-    Uses local YOLO pose/person weights when available (never forces a download).
-    Filters spectators/ball-kids using court homography when court_cal is supplied.
+    Resolves local YOLO pose weights via model_path, COURTSIDE_POSE_MODEL,
+    or weights/yolo11n-pose.pt; when ultralytics is installed and local
+    weights are absent, auto-downloads yolo11n-pose.pt into weights/
+    unless disabled via allow_download=False, COURTSIDE_POSE_AUTO_DOWNLOAD=0,
+    or COURTSIDE_OFFLINE=1. Filters spectators/ball-kids using court
+    homography when court_cal is supplied.
     """
     if not frames:
-        return []
-    weights = _resolve_local_pose_weights(model_path)
-    if weights is None:
         return []
     try:
         from ultralytics import YOLO  # type: ignore[import-untyped]
     except ImportError:
         return []
 
-    model = YOLO(str(weights))
+    weights = resolve_pose_model_path(model_path)
+    if weights is not None:
+        model_target = str(weights)
+    elif _pose_auto_download_enabled(allow_download):
+        model_target = _pose_download_target(model_path)
+    else:
+        return []
+
+    try:
+        model = YOLO(model_target)
+    except Exception:
+        return []
     h, w = frames[0].shape[:2]
     per_frame: list[list[PersonDetection]] = []
 

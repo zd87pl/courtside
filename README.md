@@ -238,7 +238,9 @@ calls) and optional frame-by-frame **TrackNetV4 Type B ONNX** GPU tracking
   courtside match.mp4 --attach-chart match_manifest.json --full-quality
 
   # Job 2: add TrackNetV4 Type B ONNX ball tracking, court homography, player ID & marked evidence clips
-  python -m pip install -e '.[tracking]'
+  python -m pip install -e '.[tracking,pose]'
+  # yolo11n-pose.pt (~6 MB, separately licensed -- not committed to git) auto-downloads
+  # into weights/yolo11n-pose.pt on first run, or can be pre-fetched via COURTSIDE_POSE_MODEL
   courtside match.mp4 --attach-chart match_manifest.json --full-quality \
     --gpu-track --ball-model weights/tracknetv4_type_b_tennis.onnx
   ```

@@ -173,13 +173,36 @@ python -m courtside.eval_harness test_match_40.json match_courtside/ \
 | `--opponent-name NAME` | — | `None` | Optional opponent name (used to title opponent weaknesses & game plan) |
 | `--eval-ground-truth MANIFEST` | — | `None` | Run acceptance evaluation harness after processing |
 
-### Court calibration & player tracking (Python API)
+### Pose weights (`yolo11n-pose.pt`) & player tracking (Python API)
 
 By default, `run_gpu_tracking()` auto-detects singles/service lines via
-`court_geom.py` and runs EMA-smoothed court player detection & shirt-color
-identity matching via `player_id.py` (using `COURTSIDE_POSE_MODEL` or local
-YOLO pose weights when available). To supply known court corners explicitly
-(e.g. fixed-camera club installations):
+`court_geom.py`, runs YOLO11n-pose player detection & multi-region outfit
+identity matching via `player_id.py`, and passes the matched tracked player's
+pose at contact (`contact_pose`) into `build_7tap_measurement()` (leaving
+`contact_pose=None` whenever identity is uncertain).
+
+**Why `yolo11n-pose.pt` is not committed to git:** this repository is
+MIT-licensed while Ultralytics `yolo11n-pose.pt` is separately licensed
+(AGPL-3.0 / Enterprise; see [third-party licensing](third-party.md)), and
+binary model weights (`*.pt`, `weights/`) are gitignored.
+
+**Pose weight resolution order:**
+1. Explicit `pose_model` argument to `run_gpu_tracking()`
+2. `COURTSIDE_POSE_MODEL` environment variable
+3. Local auto-discovery (`weights/yolo11n-pose.pt`, `yolo11n-pose.pt`, `/opt/courtside/yolo11n-pose.pt`)
+4. **Automatic first-run download:** when `ultralytics` is installed and no local
+   file is present, `detect_court_players()` automatically downloads
+   `yolo11n-pose.pt` (~6 MB) into `weights/yolo11n-pose.pt` (disable with
+   `COURTSIDE_POSE_AUTO_DOWNLOAD=0` or `COURTSIDE_OFFLINE=1`).
+
+To pre-fetch `yolo11n-pose.pt` explicitly before running offline:
+
+```bash
+mkdir -p weights && curl -fsSL -o weights/yolo11n-pose.pt \
+  https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt
+```
+
+To supply known court corners explicitly (e.g. fixed-camera club installations):
 
 ```python
 from courtside.tracking import run_gpu_tracking
