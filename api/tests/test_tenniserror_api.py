@@ -55,9 +55,15 @@ def _sample_manifest(*, expected_count: int = 2, error_ids: list[str] | None = N
         video_filename="match.mp4",
         tracked_player=TrackedPlayerProfile(
             player_id="p1",
+            player_name="Maddie",
             shirt_color="white",
+            shorts_color="navy",
+            headwear="white",
             handedness="left",
+            match_date="2026-12-21",
             opponent_shirt_color="black",
+            opponent_headwear="no hat",
+            opponent_name="Elena",
             opponent_handedness="right",
         ),
         expected_error_count=expected_count,
@@ -578,7 +584,52 @@ def test_start_chart_attach_skips_model_allowlist_and_gpu_track_requires_flag(cl
 
     cfg = replace(settings(), enable_gpu_tracking=True)
     monkeypatch.setattr("courtside_api.app.settings", lambda: cfg)
-    r_gpu_ok = client.post(f"/v1/jobs/{row['id']}/start", json={"options": {"job_type": "gpu_track"}})
+
+    # Hard pre-charting gate: gpu_track without Singles Player Identification -> 422
+    r_gpu_missing = client.post(f"/v1/jobs/{row['id']}/start", json={"options": {"job_type": "gpu_track"}})
+    assert r_gpu_missing.status_code == 422
+    detail = r_gpu_missing.json()["detail"]
+    assert detail["code"] == "incomplete_player_identification"
+    for field in ("player_name", "handedness", "shirt", "shorts", "headwear", "opponent.shirt", "opponent.headwear"):
+        assert field in detail["missing_fields"]
+
+    # Partial tracked_player (missing shorts, headwear, opponent.headwear) -> 422
+    r_gpu_partial = client.post(f"/v1/jobs/{row['id']}/start", json={
+        "options": {
+            "job_type": "gpu_track",
+            "tracked_player": {
+                "player_id": "p1",
+                "player_name": "Maddie",
+                "shirt_color": "white",
+                "handedness": "left",
+                "opponent_shirt_color": "black",
+            },
+        }
+    })
+    assert r_gpu_partial.status_code == 422
+    p_detail = r_gpu_partial.json()["detail"]
+    assert p_detail["code"] == "incomplete_player_identification"
+    assert set(p_detail["missing_fields"]) == {"shorts", "headwear", "opponent.headwear"}
+
+    # Complete TEM Singles Player Identification -> 200 queued
+    r_gpu_ok = client.post(f"/v1/jobs/{row['id']}/start", json={
+        "options": {
+            "job_type": "gpu_track",
+            "player_identification": {
+                "player_name": "Maddie",
+                "handedness": "left",
+                "shirt": "white",
+                "shorts": "navy",
+                "headwear": "no hat",
+                "match_date": "2026-12-21",
+                "opponent": {
+                    "shirt": "black",
+                    "headwear": "red",
+                    "name": "Elena",
+                },
+            },
+        }
+    })
     assert r_gpu_ok.status_code == 200
     assert r_gpu_ok.json()["status"] == "queued"
 
@@ -780,3 +831,54 @@ def test_chart_attach_analyze_session_shape_round_trips_through_publish_and_api(
     assert clip["download_allowed"] is False
     assert clip["thumbnail_url"].endswith("/error_clips/err_01.jpg")
     assert client.get(f"/v1/jobs/{done_row['id']}/clips/err_01?download=1").status_code == 403
+
+
+def test_manifest_upload_rejects_incomplete_singles_player_id(client, monkeypatch):
+    row = make_row(status="awaiting_upload")
+    monkeypatch.setattr(jobs, "get", lambda *a: row)
+
+    bad_manifest = _sample_manifest(expected_count=2)
+    bad_manifest["tracked_player"] = {
+        "player_id": "p1",
+        "shirt_color": "white",
+        "handedness": "left",
+    }
+    r = client.post(f"/v1/jobs/{row['id']}/manifest", json=bad_manifest)
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail["code"] == "incomplete_player_identification"
+    assert set(detail["missing_fields"]) == {
+        "player_name",
+        "shorts",
+        "headwear",
+        "opponent.shirt",
+        "opponent.headwear",
+    }
+
+
+def test_job_options_forwards_singles_player_identification_to_argv():
+    from courtside.tenniserror_schema import OpponentIdentity, SinglesPlayerIdentification
+
+    pid = SinglesPlayerIdentification(
+        player_name="Maddie",
+        handedness="left",
+        shirt="white",
+        shorts="navy",
+        headwear="no hat",
+        match_date="2026-12-21",
+        opponent=OpponentIdentity(shirt="black", headwear="red", name="Elena"),
+    )
+    opts = JobOptions(job_type="gpu_track", player_identification=pid)
+    argv = opts.to_argv("/w/match.mp4", "/w/out", "https://openrouter.ai/api/v1", "qwen/qwen3.8-27b")
+    for flag, val in (
+        ("--player-name", "Maddie"),
+        ("--tracked-shirt", "white"),
+        ("--player-shorts", "navy"),
+        ("--player-headwear", "no hat"),
+        ("--tracked-hand", "left"),
+        ("--match-date", "2026-12-21"),
+        ("--opponent-shirt", "black"),
+        ("--opponent-headwear", "red"),
+        ("--opponent-name", "Elena"),
+    ):
+        assert flag in argv and argv[argv.index(flag) + 1] == val

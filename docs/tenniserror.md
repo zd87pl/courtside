@@ -162,8 +162,15 @@ python -m courtside.eval_harness test_match_40.json match_courtside/ \
 | `--gpu-track` | — | `False` | Run Job 2 tracking (`courtside.tracking.run_gpu_tracking`) |
 | `--device` | — | `auto` | `auto` \| `mps` \| `cuda` \| `cpu` |
 | `--ball-model ONNX` | — | auto | TrackNetV4 ONNX weights path (overrides `COURTSIDE_TRACKNET_ONNX` / `COURTSIDE_TRACKNET_WEIGHTS` / auto-discovery) |
-| `--tracked-shirt COLOR` | — | `None` | Tracked player shirt color override (used for CSV manifests & player ID) |
-| `--tracked-hand` | — | `None` | `left` \| `right` handedness override |
+| `--player-name NAME` | — | `None` | Tracked player full name (required before `--gpu-track` charting) |
+| `--tracked-shirt COLOR` | `--player-shirt` | `None` | Tracked player shirt colour from the 11-colour TEM palette |
+| `--player-shorts COLOR` | — | `None` | Tracked player shorts/skirt colour from the 11-colour TEM palette |
+| `--player-headwear CHOICE` | — | `None` | Tracked player headwear (11-colour TEM palette or `'no hat'`) |
+| `--tracked-hand` | `--player-hand`, `--handedness` | `None` | `left` \| `right` handedness (never defaulted) |
+| `--match-date DATE` | — | `None` | Optional match date (e.g. `2026-12-21`) |
+| `--opponent-shirt COLOR` | — | `None` | Opponent shirt colour from the 11-colour TEM palette |
+| `--opponent-headwear CHOICE` | — | `None` | Opponent headwear (11-colour TEM palette or `'no hat'`) |
+| `--opponent-name NAME` | — | `None` | Optional opponent name (used to title opponent weaknesses & game plan) |
 | `--eval-ground-truth MANIFEST` | — | `None` | Run acceptance evaluation harness after processing |
 
 ### Court calibration & player tracking (Python API)
@@ -292,7 +299,7 @@ curl -fsS -X POST "$BASE/v1/jobs/$JOB_ID/clips/err_001/qa" "${AUTH[@]}" \
 | `404 Not Found` | Unknown job, clip, thumbnail, or evidence clip. |
 | `409 Conflict` | Job not `awaiting_upload` (on `/manifest`), upload missing (on `/start`), or job not `succeeded` (on clip reads). |
 | `413 Payload Too Large` | Uploaded video exceeds `MAX_UPLOAD_BYTES`. |
-| `422 Unprocessable Entity` | `gpu_track` requested while `ENABLE_GPU_TRACKING=false`, or manifest count mismatch / duplicate `error_id`. |
+| `422 Unprocessable Entity` | `gpu_track` requested while `ENABLE_GPU_TRACKING=false`, manifest count mismatch / duplicate `error_id`, or `code: "incomplete_player_identification"` with `missing_fields` when required Singles Player Identification fields are missing. |
 | `429 Too Many Requests` | Concurrent job limit reached for account. |
 | Worker `error_code: "missing_manifest"` | `chart_attach` or `gpu_track` job reached worker without `manifest_key`. Worker fails fast and refuses to enter the VLM pipeline. |
 
@@ -305,6 +312,47 @@ Pure-Python/Pydantic models live in
 `cv2`, `torch`, `ultralytics`, or `numpy` imports — safe for `api/`).
 Ingestion lives in [courtside/chart_ingest.py](../courtside/chart_ingest.py).
 
+### Singles Player Identification (Hard Pre-Charting Gate)
+
+Before any singles match video can start charting (`POST /v1/jobs/{job_id}/manifest`,
+`POST /v1/jobs/{job_id}/start` with `job_type: "gpu_track"`, or `run_gpu_tracking()`),
+all 7 required **Singles Player Identification** fields must be explicitly provided.
+Nothing is pre-selected or defaulted (especially `handedness`).
+
+| Field | Entity | Required | Allowed values |
+|---|---|---|---|
+| `player_name` | Tracked player | **Yes** | Non-empty string (the player who receives the error report) |
+| `handedness` | Tracked player | **Yes** | `"left"` \| `"right"` (never pre-selected; determines FH vs BH — for a left-hander, backhand is on their own right side) |
+| `shirt` (`shirt_color`) | Tracked player | **Yes** | 11-colour palette below |
+| `shorts` (`shorts_color`) | Tracked player | **Yes** | 11-colour palette below (shorts / skirt) |
+| `headwear` | Tracked player | **Yes** | `"no hat"` or any of the 11 colours below |
+| `match_date` | Match | Optional | Date string (e.g. `"2026-12-21"`) |
+| `opponent.shirt` (`opponent_shirt_color`) | Opponent | **Yes** | 11-colour palette below |
+| `opponent.headwear` (`opponent_headwear`) | Opponent | **Yes** | `"no hat"` or any of the 11 colours below |
+| `opponent.name` (`opponent_name`) | Opponent | Optional | Used to title opponent weaknesses & game plan (opponent gets no error report) |
+
+**Exact 11-colour clothing palette (`ClothingColor`):**
+`white`, `black`, `grey` (`"gray"` normalized to `"grey"`), `navy`, `blue`, `red`, `pink`, `green`, `yellow`, `orange`, `purple`.
+**Headwear (`HeadwearChoice`):** `"no hat"` or any of the 11 colours above.
+
+**Runtime identification rules (`courtside/tracking/player_id.py`):**
+- Players are matched across changeovers strictly by multi-part clothing (`shirt` + `shorts` + `headwear` vs opponent `shirt` + `headwear`), **never** by near/far court end.
+- Same-shirt players are separated via shorts and headwear.
+- If outfits conflict or are indistinguishable (e.g. identical outfits on both players) or handedness/contact side is ambiguous, the pipeline marks the observation `uncertain: true` (`player_id: null` / `wing.value: null`) rather than guessing.
+
+**Example HTTP `422` pre-charting gate rejection:**
+
+```json
+{
+  "detail": {
+    "code": "incomplete_player_identification",
+    "message": "Incomplete Singles Player Identification — charting cannot start (missing required fields: shorts, headwear, opponent.headwear).",
+    "missing_fields": ["shorts", "headwear", "opponent.headwear"],
+    "invalid_fields": {}
+  }
+}
+```
+
 ### JSON (`schema_version: "tenniserror.v1"`)
 
 ```json
@@ -315,11 +363,17 @@ Ingestion lives in [courtside/chart_ingest.py](../courtside/chart_ingest.py).
   "video_sha256": null,
   "tracked_player": {
     "player_id": "p1",
-    "display_name": "Tracked Player",
+    "player_name": "Maddie",
     "shirt_color": "white",
+    "shorts_color": "navy",
+    "headwear": "no hat",
     "handedness": "left",
-    "opponent_shirt_color": "black",
-    "opponent_handedness": "right"
+    "match_date": "2026-12-21",
+    "opponent": {
+      "shirt": "black",
+      "headwear": "red",
+      "name": "Elena"
+    }
   },
   "expected_error_count": 40,
   "errors": [
