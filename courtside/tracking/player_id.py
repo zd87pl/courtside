@@ -718,3 +718,147 @@ def associate_person_detections(
                 else:
                     active[tid] = (bbox, missed + 1)
     return out
+
+
+def smooth_person_detections(
+    detections: Sequence[PersonDetection],
+    *,
+    alpha: float = 0.45,
+) -> list[PersonDetection]:
+    """Apply per-track exponential moving average smoothing to player bboxes."""
+    if not detections or alpha >= 1.0:
+        return list(detections)
+    a = float(np.clip(alpha, 0.05, 1.0))
+    prev: dict[int, tuple[float, float, float, float]] = {}
+    out: list[PersonDetection] = []
+    for d in sorted(detections, key=lambda x: (x.frame_idx, x.track_id or 0)):
+        tid = 0 if d.track_id is None else int(d.track_id)
+        bx = tuple(float(v) for v in d.bbox)
+        if tid in prev:
+            px = prev[tid]
+            bx = tuple(a * c + (1.0 - a) * p for c, p in zip(bx, px))  # type: ignore[assignment]
+        prev[tid] = bx  # type: ignore[assignment]
+        out.append(
+            PersonDetection(
+                frame_idx=d.frame_idx,
+                t_s=d.t_s,
+                bbox=bx,  # type: ignore[arg-type]
+                confidence=d.confidence,
+                kpts=d.kpts,
+                track_id=d.track_id,
+            )
+        )
+    return out
+
+
+def _resolve_local_pose_weights(model_path: str | Path | None = None) -> Path | None:
+    """Return an existing local YOLO pose/person weight file without triggering downloads."""
+    from pathlib import Path as _Path
+
+    candidates: list[_Path] = []
+    if model_path is not None:
+        candidates.append(_Path(model_path))
+    repo_root = _Path(__file__).resolve().parents[2]
+    candidates.extend([
+        repo_root / "yolo11n-pose.pt",
+        repo_root / "weights" / "yolo11n-pose.pt",
+        repo_root / "yolo11n.pt",
+        repo_root / "weights" / "yolo11n.pt",
+    ])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def detect_court_players(
+    frames: Sequence[np.ndarray],
+    *,
+    fps: float = 30.0,
+    court_cal: Any | None = None,
+    model_path: str | Path | None = None,
+    conf_thresh: float = 0.25,
+    smooth_alpha: float = 0.45,
+    device: str | None = None,
+) -> list[PersonDetection]:
+    """Detect and temporally track up to two active singles players (near + far).
+
+    Uses local YOLO pose/person weights when available (never forces a download).
+    Filters spectators/ball-kids using court homography when court_cal is supplied.
+    """
+    if not frames:
+        return []
+    weights = _resolve_local_pose_weights(model_path)
+    if weights is None:
+        return []
+    try:
+        from ultralytics import YOLO  # type: ignore[import-untyped]
+    except ImportError:
+        return []
+
+    model = YOLO(str(weights))
+    h, w = frames[0].shape[:2]
+    per_frame: list[list[PersonDetection]] = []
+
+    for idx, frame in enumerate(frames):
+        t_s = idx / max(float(fps), 1e-6)
+        kwargs: dict[str, Any] = {"verbose": False, "conf": conf_thresh, "classes": [0]}
+        if device:
+            kwargs["device"] = device
+        res_list = model.predict(frame, **kwargs)
+        cands_near: list[tuple[float, PersonDetection]] = []
+        cands_far: list[tuple[float, PersonDetection]] = []
+        if res_list:
+            r0 = res_list[0]
+            boxes = getattr(r0, "boxes", None)
+            kpts_obj = getattr(r0, "keypoints", None)
+            kpts_data = kpts_obj.data.cpu().numpy() if kpts_obj is not None and kpts_obj.data is not None else None
+            if boxes is not None and len(boxes) > 0:
+                xyxy = boxes.xyxy.cpu().numpy()
+                confs = boxes.conf.cpu().numpy()
+                for bi in range(len(xyxy)):
+                    x1, y1, x2, y2 = [float(v) for v in xyxy[bi]]
+                    bw, bh = x2 - x1, y2 - y1
+                    if bw < 10 or bh < 20:
+                        continue
+                    cx, foot_y = 0.5 * (x1 + x2), y2
+                    conf = float(confs[bi])
+                    kpts = kpts_data[bi] if (kpts_data is not None and bi < len(kpts_data)) else None
+
+                    side: str | None = None
+                    score = conf * (bw * bh) ** 0.25
+                    if court_cal is not None and hasattr(court_cal, "pixel_to_court"):
+                        cm = court_cal.pixel_to_court(cx, foot_y)
+                        if cm is not None:
+                            xm, ym = float(cm[0]), float(cm[1])
+                            if -2.5 <= xm <= 13.5 and -6.5 <= ym <= 29.5:
+                                center_pen = abs(xm - 5.485)
+                                score = conf * 2.0 - 0.08 * center_pen
+                                side = "near" if foot_y > h * 0.55 else "far"
+                    else:
+                        if 0.08 * w <= cx <= 0.92 * w and foot_y >= 0.20 * h:
+                            side = "near" if foot_y > h * 0.55 else "far"
+
+                    if side is None:
+                        continue
+                    det = PersonDetection(
+                        frame_idx=idx,
+                        t_s=t_s,
+                        bbox=(x1, y1, x2, y2),
+                        confidence=conf,
+                        kpts=kpts,
+                    )
+                    if side == "near":
+                        cands_near.append((score, det))
+                    else:
+                        cands_far.append((score, det))
+
+        chosen: list[PersonDetection] = []
+        if cands_near:
+            chosen.append(max(cands_near, key=lambda x: x[0])[1])
+        if cands_far:
+            chosen.append(max(cands_far, key=lambda x: x[0])[1])
+        per_frame.append(chosen)
+
+    associated = associate_person_detections(per_frame, min_iou=0.15, max_missed=15)
+    return smooth_person_detections(associated, alpha=smooth_alpha)

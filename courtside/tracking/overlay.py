@@ -504,7 +504,7 @@ def _draw_player_overlay(
 
     if p.role == "tracked":
         color = _PLAYER_TRACKED
-        badge_text = "TRACKED PLAYER"
+        badge_text = p.label.strip() if p.label and p.label.strip() else "TRACKED PLAYER"
     elif p.role == "opponent":
         color = _PLAYER_OPPONENT
         badge_text = p.label.strip() if p.label and p.label.strip() else "OPPONENT"

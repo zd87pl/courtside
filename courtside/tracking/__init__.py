@@ -258,10 +258,16 @@ def run_gpu_tracking(
         ball_obs: list[BallObservation] = track_ball_sequence(frames, backend, fps=fps)
         events = detect_ball_events(ball_obs, court_cal=cal)
 
-        # 3) Player identity placeholder (no forced weight download during default run)
+        # 3) Player detection & persistent identity tracking (local weights only, no downloads)
         matches: dict[int, Any] = {}
         player_obs = []
         matcher.reset_spatial_tracks()
+        if resolved_device != "cpu" or getattr(manifest, "enable_player_tracking", False):
+            person_dets = detect_court_players(frames, fps=fps, court_cal=cal)
+            if person_dets:
+                matches, player_obs = matcher.resolve_segment(
+                    frames, person_dets, ball_observations=ball_obs, court_cal=cal
+                )
 
         # 4) Choose contact frame near mid-clip / nominal offset & build 7-tap measurements
         contact_idx = min(len(ball_obs) - 1, max(0, int(round(pre_shot_s * fps))))
