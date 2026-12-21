@@ -862,3 +862,94 @@ def detect_ball_events(
             last_net_frame = cur_o.frame_idx
 
     return events
+
+
+def refine_exit_states(
+    observations: Sequence[BallObservation],
+    frame_w: int,
+    frame_h: int,
+    *,
+    edge_margin_px: float = 60.0,
+    static_px: float = 4.0,
+    static_min_run: int = 6,
+) -> list[BallObservation]:
+    """Honesty post-pass over a tracked sequence.
+
+    1. Static false positives: a run of >= static_min_run observed frames whose
+       consecutive positions move < static_px is demoted to "lost" (a ball in
+       flight never sits still; usually a logo, light or line artefact).
+    2. Edge exits: when the ball's last observed position is within
+       edge_margin_px of the frame boundary, or any frame of the following gap
+       was already predicted "out_of_frame", the whole gap until the next
+       observation is labelled "out_of_frame" instead of occluded/lost.
+    Coordinates are always None on non-observed frames.
+    """
+    import math as _math
+
+    obs = list(observations)
+    n = len(obs)
+
+    def _strip(o: BallObservation, state: str) -> BallObservation:
+        return BallObservation(
+            frame_idx=o.frame_idx, t_s=o.t_s, state=state, x_px=None, y_px=None,  # type: ignore[arg-type]
+            confidence=0.0, source=o.source, predicted_px_internal_only=o.predicted_px_internal_only,
+        )
+
+    obs_idx = [i for i, o in enumerate(obs) if o.state == "observed"]
+    runs: list[list[int]] = []
+    for i in obs_idx:
+        if runs and i - runs[-1][-1] <= 6:
+            p = obs[runs[-1][-1]]
+            o = obs[i]
+            d = _math.hypot(float(o.x_px) - float(p.x_px), float(o.y_px) - float(p.y_px))  # type: ignore[arg-type]
+            if d < 40.0 * (i - runs[-1][-1]):
+                runs[-1].append(i)
+                continue
+        runs.append([i])
+    for rr in runs:
+        if len(rr) < static_min_run:
+            continue
+        xs = [float(obs[k].x_px) for k in rr]  # type: ignore[arg-type]
+        ys = [float(obs[k].y_px) for k in rr]  # type: ignore[arg-type]
+        spread = _math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        if spread / max(1, rr[-1] - rr[0]) < static_px:
+            for k in range(rr[0], rr[-1] + 1):
+                obs[k] = _strip(obs[k], "lost")
+
+    i = 0
+    while i < n:
+        if obs[i].state == "observed":
+            i += 1
+            continue
+        j = i
+        while j < n and obs[j].state != "observed":
+            j += 1
+        prev = obs[i - 1] if i > 0 and obs[i - 1].state == "observed" else None
+        near_edge = False
+        if prev is not None:
+            x, y = float(prev.x_px), float(prev.y_px)  # type: ignore[arg-type]
+            near_edge = (
+                x < edge_margin_px or y < edge_margin_px
+                or x > frame_w - edge_margin_px or y > frame_h - edge_margin_px
+            )
+        predicted_out = any(obs[k].state == "out_of_frame" for k in range(i, j))
+        exit_from = i if (near_edge or (prev is not None and predicted_out)) else None
+        if exit_from is None and prev is not None and i >= 2 and obs[i - 2].state == "observed":
+            # Ballistic extrapolation from the last two observations: if the ball
+            # would leave the frame before the gap ends, label from that frame on.
+            pp = obs[i - 2]
+            vx = float(prev.x_px) - float(pp.x_px)  # type: ignore[arg-type]
+            vy = float(prev.y_px) - float(pp.y_px)  # type: ignore[arg-type]
+            if _math.hypot(vx, vy) >= 6.0:
+                x, y = float(prev.x_px), float(prev.y_px)  # type: ignore[arg-type]
+                for k in range(i, j):
+                    x += vx
+                    y += vy
+                    if x < 0 or y < 0 or x >= frame_w or y >= frame_h:
+                        exit_from = k
+                        break
+        if exit_from is not None:
+            for k in range(exit_from, j):
+                obs[k] = _strip(obs[k], "out_of_frame")
+        i = j
+    return obs
