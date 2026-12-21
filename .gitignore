@@ -45,3 +45,6 @@ demo_media/
 backups/
 *.dump
 *.backup
+
+# Local uv lockfile
+uv.lock

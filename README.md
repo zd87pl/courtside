@@ -22,6 +22,7 @@ Postgres and a MinIO-compatible S3 store (Silo, `pgsty/silo`) in Docker.
 | Try the API on your computer | [Local API quick start](#local-api-quick-start) |
 | Connect an existing app/backend | [Integration overview](#integrate-with-your-app), then the [full API contract](api/MOBILE_INTEGRATION.md) |
 | Serve short replay clips for each marked error | [Error replay clips](#error-replay-clips) and [API clip contract](api/MOBILE_INTEGRATION.md#error-replay-clips) |
+| Attach charted TennisError manifests & run TrackNetV4 GPU tracking | [TennisError integration & API guide](docs/tenniserror.md) |
 | Deploy with your own keys and infrastructure | [Deployment guide](api/DEPLOYMENT.md): Fly.io or your own containers |
 | Change or test the Python code | [Developer workflow](#developer-workflow) |
 | Run analysis or click-to-replay locally on a Mac | [Local pipeline and UI guide](docs/local-development.md) |
@@ -223,6 +224,38 @@ chunking, error replay clips, errors, retries, WebViews, and webhook verificatio
 Use the checked-in [OpenAPI schema](api/openapi.json) to generate a client, or
 fetch `/openapi.json` from the deployed version. No mobile SDK or end-user
 authentication service is included.
+
+### TennisError evidence clips & TrackNetV4 GPU tracking
+
+Alongside the default VLM pipeline, Courtside includes the **TennisError**
+extension for trusted charted manifests (`chart_attach`, zero VLM/OpenRouter
+calls) and optional frame-by-frame **TrackNetV4 Type B ONNX** GPU tracking
+(`gpu_track`):
+
+- **CLI quickstart:**
+  ```bash
+  # Job 1: full-quality, uncropped per-error clips + thumbnails + automated QA (no VLM)
+  courtside match.mp4 --attach-chart match_manifest.json --full-quality
+
+  # Job 2: add TrackNetV4 Type B ONNX ball tracking, court homography, player ID & marked evidence clips
+  python -m pip install -e '.[tracking]'
+  courtside match.mp4 --attach-chart match_manifest.json --full-quality \
+    --gpu-track --ball-model weights/tracknetv4_type_b_tennis.onnx
+  ```
+- **API & dual CPU/GPU workers:** Attach a manifest with
+  `POST /v1/jobs/{job_id}/manifest`, start with `options.job_type` set to
+  `"chart_attach"` or `"gpu_track"`, fetch thumbnails and marked evidence clips
+  via `/clips/{clip_id}/thumbnail` and `/clips/{clip_id}/evidence`, and record
+  immutable-substitution QA reviews via `POST /v1/jobs/{job_id}/clips/{clip_id}/qa`.
+- **Honest AI guarantees:** `MeasuredValue[T]` keeps uncertain 7-tap fields
+  blank (`value=None`), `ClipQARecord.substituted` is structurally `false`,
+  and ball tracking coordinates are strictly `null` on `occluded`,
+  `out_of_frame`, and `lost` frames.
+
+See the [TennisError integration & operations guide](docs/tenniserror.md) for
+TrackNetV4 weight setup, full CLI flags, `curl` API examples, Postgres
+migration `004_tenniserror.sql`, `api/Dockerfile.gpu`, and Cloudflare R2 / S3
+configuration.
 
 ## Deploy on your infrastructure
 
