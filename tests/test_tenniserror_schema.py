@@ -642,3 +642,144 @@ def test_validate_manifest_integrity_timestamps_and_serves() -> None:
     assert any("timestamp_negative: serve 's1'" in i for i in issues)
     assert any("timestamp_out_of_range: serve 's1'" in i for i in issues)
     assert len(manifest.errors) == 3  # nothing dropped or mutated
+
+
+# ---------------------------------------------------------------------------
+# TEM Singles Player Identification (Dec 21, 2026 spec)
+# ---------------------------------------------------------------------------
+
+
+def test_tem_11_color_palette_and_headwear_validation():
+    from courtside.tenniserror_schema import (
+        CLOTHING_COLORS,
+        HEADWEAR_CHOICES,
+        NO_HAT,
+        OpponentIdentity,
+        SinglesPlayerIdentification,
+        normalize_clothing_color,
+        normalize_headwear,
+    )
+
+    assert len(CLOTHING_COLORS) == 11
+    assert set(CLOTHING_COLORS) == {
+        "white", "black", "grey", "navy", "blue", "red",
+        "pink", "green", "yellow", "orange", "purple",
+    }
+    assert NO_HAT == "no hat"
+    assert len(HEADWEAR_CHOICES) == 12
+
+    for col in CLOTHING_COLORS:
+        assert normalize_clothing_color(col) == col
+        assert normalize_headwear(col) == col
+    assert normalize_clothing_color("gray") == "grey"
+    assert normalize_clothing_color("  NAVY ") == "navy"
+    assert normalize_headwear("No Hat") == "no hat"
+    assert normalize_headwear("no_hat") == "no hat"
+    assert normalize_headwear("gray") == "grey"
+
+    for bad in ("teal", "neon", "beige", "", "unknown"):
+        with pytest.raises(ValueError):
+            normalize_clothing_color(bad)
+        with pytest.raises(ValueError):
+            normalize_headwear(bad)
+
+    # Full valid intake (nested opponent)
+    pid = SinglesPlayerIdentification(
+        player_name="Maddie",
+        handedness="left",
+        shirt="white",
+        shorts="navy",
+        headwear="no hat",
+        match_date="2026-12-21",
+        opponent=OpponentIdentity(shirt="red", headwear="white", name="Elena"),
+    )
+    assert pid.player_name == "Maddie"
+    assert pid.handedness == "left"
+    assert pid.opponent.name == "Elena"
+
+    # Optional match_date and opponent.name may be omitted
+    pid_min = SinglesPlayerIdentification(
+        player_name="Maddie",
+        handedness="right",
+        shirt="gray",
+        shorts="black",
+        headwear="green",
+        opponent={"shirt": "pink", "headwear": "no hat"},
+    )
+    assert pid_min.shirt == "grey"
+    assert pid_min.match_date is None
+    assert pid_min.opponent.name is None
+
+    # Flat opponent aliases also parse cleanly
+    pid_flat = SinglesPlayerIdentification.model_validate({
+        "player_name": "Maddie",
+        "handedness": "left",
+        "shirt_color": "blue",
+        "shorts_color": "white",
+        "headwear": "yellow",
+        "opponent_shirt": "orange",
+        "opponent_headwear": "purple",
+    })
+    assert pid_flat.opponent.shirt == "orange"
+    assert pid_flat.opponent.headwear == "purple"
+
+
+def test_singles_player_id_hard_gate_rejects_missing_or_defaulted_fields():
+    from courtside.tenniserror_schema import (
+        PlayerIdentificationError,
+        TrackedPlayerProfile,
+        validate_singles_player_identification,
+    )
+
+    # None -> all 7 required fields reported missing
+    with pytest.raises(PlayerIdentificationError) as exc_all:
+        validate_singles_player_identification(None)
+    assert exc_all.value.code == "incomplete_player_identification"
+    assert exc_all.value.missing_fields == [
+        "player_name",
+        "handedness",
+        "shirt",
+        "shorts",
+        "headwear",
+        "opponent.shirt",
+        "opponent.headwear",
+    ]
+
+    # Handedness is NEVER pre-selected / defaulted
+    with pytest.raises(PlayerIdentificationError) as exc_hand:
+        validate_singles_player_identification({
+            "player_name": "Maddie",
+            "shirt": "white",
+            "shorts": "navy",
+            "headwear": "no hat",
+            "opponent": {"shirt": "black", "headwear": "no hat"},
+        })
+    assert exc_hand.value.missing_fields == ["handedness"]
+
+    # Legacy TrackedPlayerProfile missing TEM fields fails the hard gate
+    legacy = TrackedPlayerProfile(player_id="p1", shirt_color="white", handedness="right")
+    with pytest.raises(PlayerIdentificationError) as exc_leg:
+        validate_singles_player_identification(legacy)
+    assert set(exc_leg.value.missing_fields) == {
+        "player_name",
+        "shorts",
+        "headwear",
+        "opponent.shirt",
+        "opponent.headwear",
+    }
+
+    # Complete TrackedPlayerProfile passes the hard gate
+    complete = TrackedPlayerProfile(
+        player_id="p1",
+        player_name="Maddie",
+        shirt_color="white",
+        shorts_color="navy",
+        headwear="white",
+        handedness="left",
+        opponent_shirt_color="black",
+        opponent_headwear="no hat",
+    )
+    validated = complete.to_singles_identification()
+    assert validated.player_name == "Maddie"
+    assert validated.shorts == "navy"
+    assert validated.opponent.headwear == "no hat"

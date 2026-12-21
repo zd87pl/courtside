@@ -329,8 +329,15 @@ def _attach_chart(
     allow_clip_download: bool = False,
     device: str = "auto",
     ball_model: Path | None = None,
+    player_name: str | None = None,
     tracked_shirt: str | None = None,
+    player_shorts: str | None = None,
+    player_headwear: str | None = None,
     tracked_hand: str | None = None,
+    match_date: str | None = None,
+    opponent_shirt: str | None = None,
+    opponent_headwear: str | None = None,
+    opponent_name: str | None = None,
     clip_crf: int = 18,
     clip_codec: str = "libx264",
     eval_ground_truth: Path | None = None,
@@ -348,7 +355,9 @@ def _attach_chart(
         CLIP_POST_RESULT_S,
         CLIP_PRE_SHOT_S,
         ClipTimingConfig,
+        PlayerIdentificationError,
         TrackedPlayerProfile,
+        validate_singles_player_identification,
     )
 
     if not manifest_path.is_file():
@@ -357,11 +366,28 @@ def _attach_chart(
 
     tracked_player: TrackedPlayerProfile | None = None
     if manifest_path.suffix.lower() == ".csv":
-        tracked_player = TrackedPlayerProfile(
-            player_id="tracked_player",
-            shirt_color=tracked_shirt or "unknown",
-            handedness=tracked_hand or "right",
-        )
+        if not tracked_shirt or not tracked_hand:
+            _log(
+                "error: CSV manifests require explicit --player-shirt/--tracked-shirt "
+                "and --handedness/--tracked-hand (handedness is never defaulted)"
+            )
+            return 2
+        try:
+            tracked_player = TrackedPlayerProfile(
+                player_id="tracked_player",
+                player_name=player_name,
+                shirt_color=tracked_shirt,
+                shorts_color=player_shorts,
+                headwear=player_headwear,
+                handedness=tracked_hand,
+                match_date=match_date,
+                opponent_shirt_color=opponent_shirt,
+                opponent_headwear=opponent_headwear,
+                opponent_name=opponent_name,
+            )
+        except Exception as e:
+            _log(f"error: invalid player identification for CSV manifest: {e}")
+            return 2
 
     try:
         manifest = load_manifest(
@@ -374,15 +400,53 @@ def _attach_chart(
         _log(f"error: failed to load manifest {manifest_path}: {e}")
         return 2
 
-    if tracked_shirt or tracked_hand:
+    if any((
+        player_name,
+        tracked_shirt,
+        player_shorts,
+        player_headwear,
+        tracked_hand,
+        match_date,
+        opponent_shirt,
+        opponent_headwear,
+        opponent_name,
+    )):
         tp_data = manifest.tracked_player.model_dump()
+        tp_data.pop("opponent", None)
+        if player_name:
+            tp_data["player_name"] = player_name
+            tp_data["display_name"] = player_name
         if tracked_shirt:
             tp_data["shirt_color"] = tracked_shirt
+        if player_shorts:
+            tp_data["shorts_color"] = player_shorts
+        if player_headwear:
+            tp_data["headwear"] = player_headwear
         if tracked_hand:
             tp_data["handedness"] = tracked_hand
-        manifest = manifest.model_copy(
-            update={"tracked_player": TrackedPlayerProfile.model_validate(tp_data)}
-        )
+        if match_date:
+            tp_data["match_date"] = match_date
+        if opponent_shirt:
+            tp_data["opponent_shirt_color"] = opponent_shirt
+        if opponent_headwear:
+            tp_data["opponent_headwear"] = opponent_headwear
+        if opponent_name:
+            tp_data["opponent_name"] = opponent_name
+        try:
+            manifest = manifest.model_copy(
+                update={"tracked_player": TrackedPlayerProfile.model_validate(tp_data)}
+            )
+        except Exception as e:
+            _log(f"error: invalid player identification override: {e}")
+            return 2
+
+    if gpu_track:
+        try:
+            validated_id = validate_singles_player_identification(manifest)
+            manifest = manifest.model_copy(update={"player_identification": validated_id})
+        except PlayerIdentificationError as e:
+            _log(f"error: {e}")
+            return 2
 
     duration = probe_duration(video)
     src_res = probe_resolution(video)
@@ -660,10 +724,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ball-model", type=Path, default=None, metavar="ONNX",
                    help="TrackNetV4 ONNX model weights for --gpu-track "
                         "(overrides $COURTSIDE_TRACKNET_ONNX / $COURTSIDE_TRACKNET_WEIGHTS / auto-discovery)")
-    p.add_argument("--tracked-shirt", default=None, metavar="COLOR",
-                   help="tracked player shirt color override (required/used for CSV manifests)")
-    p.add_argument("--tracked-hand", choices=("left", "right"), default=None,
-                   help="tracked player handedness override (left/right)")
+    p.add_argument("--player-name", default=None, metavar="NAME",
+                   help="tracked player full name (TEM Singles Player Identification)")
+    p.add_argument("--tracked-shirt", "--player-shirt", dest="tracked_shirt", default=None, metavar="COLOR",
+                   help="tracked player shirt colour from 11-colour TEM palette")
+    p.add_argument("--player-shorts", default=None, metavar="COLOR",
+                   help="tracked player shorts/skirt colour from 11-colour TEM palette")
+    p.add_argument("--player-headwear", default=None, metavar="HEADWEAR",
+                   help="tracked player headwear (11-colour TEM palette or 'no hat')")
+    p.add_argument("--tracked-hand", "--player-hand", "--handedness", dest="tracked_hand",
+                   choices=("left", "right"), default=None,
+                   help="tracked player handedness (left/right; never defaulted)")
+    p.add_argument("--match-date", default=None, metavar="DATE",
+                   help="optional match date (e.g. 2026-12-21)")
+    p.add_argument("--opponent-shirt", default=None, metavar="COLOR",
+                   help="opponent shirt colour from 11-colour TEM palette")
+    p.add_argument("--opponent-headwear", default=None, metavar="HEADWEAR",
+                   help="opponent headwear (11-colour TEM palette or 'no hat')")
+    p.add_argument("--opponent-name", default=None, metavar="NAME",
+                   help="optional opponent name (used to title opponent weaknesses & game plan)")
     p.add_argument("--eval-ground-truth", type=Path, default=None, metavar="MANIFEST",
                    help="run acceptance eval harness against a ground-truth manifest")
     p.add_argument("--max-error-clips", type=int, default=0, metavar="N",
@@ -755,8 +834,15 @@ def main(argv: list[str] | None = None) -> int:
             allow_clip_download=args.allow_clip_download,
             device=args.device,
             ball_model=args.ball_model.expanduser().resolve() if args.ball_model else None,
+            player_name=args.player_name,
             tracked_shirt=args.tracked_shirt,
+            player_shorts=args.player_shorts,
+            player_headwear=args.player_headwear,
             tracked_hand=args.tracked_hand,
+            match_date=args.match_date,
+            opponent_shirt=args.opponent_shirt,
+            opponent_headwear=args.opponent_headwear,
+            opponent_name=args.opponent_name,
             clip_crf=args.clip_crf,
             clip_codec=args.clip_codec,
             eval_ground_truth=args.eval_ground_truth.expanduser().resolve() if args.eval_ground_truth else None,

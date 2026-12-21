@@ -29,7 +29,12 @@ from fastapi import FastAPI, Header, HTTPException, Query, Response, status, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
-from courtside.tenniserror_schema import ChartedMatchManifest, TennisError7Tap
+from courtside.tenniserror_schema import (
+    ChartedMatchManifest,
+    PlayerIdentificationError,
+    TennisError7Tap,
+    validate_singles_player_identification,
+)
 
 from . import __version__, auth, db, jobs, storage
 from .config import settings
@@ -661,10 +666,20 @@ def start_job(job_id: str, body: StartJobRequest,
         options["model"] = None
         if options.get("allow_clip_download") is None:
             options["allow_clip_download"] = settings().allow_clip_download_default
-        if not options.get("manifest_key"):
-            existing_opts = row.get("options") if isinstance(row.get("options"), dict) else {}
-            if existing_opts.get("manifest_key"):
-                options["manifest_key"] = existing_opts["manifest_key"]
+        existing_opts = row.get("options") if isinstance(row.get("options"), dict) else {}
+        if not options.get("manifest_key") and existing_opts.get("manifest_key"):
+            options["manifest_key"] = existing_opts["manifest_key"]
+        if not options.get("player_identification") and existing_opts.get("player_identification"):
+            options["player_identification"] = existing_opts["player_identification"]
+        if not options.get("tracked_player") and existing_opts.get("tracked_player"):
+            options["tracked_player"] = existing_opts["tracked_player"]
+        if job_type == "gpu_track":
+            pid_source = options.get("player_identification") or options.get("tracked_player")
+            try:
+                validated_id = validate_singles_player_identification(pid_source)
+            except PlayerIdentificationError as exc:
+                raise HTTPException(422, detail=exc.to_detail()) from exc
+            options["player_identification"] = validated_id.model_dump(mode="json")
     try:
         row = jobs.enqueue(_uuid(job_id), principal.account_id,
                            options, body.webhook_url)
@@ -999,6 +1014,11 @@ def attach_manifest(
             422,
             f"Duplicate error_id values in manifest: {sorted(set(dupes))}",
         )
+    try:
+        validated_id = validate_singles_player_identification(body)
+    except PlayerIdentificationError as exc:
+        raise HTTPException(422, detail=exc.to_detail()) from exc
+    body = body.model_copy(update={"player_identification": validated_id})
     key = f"manifests/{principal.account_id}/{row['id']}/chart_manifest.json"
     payload = body.model_dump_json(indent=2).encode("utf-8")
     storage.client().put_object(
@@ -1009,6 +1029,7 @@ def attach_manifest(
     )
     opts = dict(row.get("options") or {})
     opts["manifest_key"] = key
+    opts["player_identification"] = validated_id.model_dump(mode="json")
     if "tracked_player" not in opts:
         opts["tracked_player"] = body.tracked_player.model_dump(mode="json")
     jobs.update_options(_uuid(job_id), principal.account_id, opts)

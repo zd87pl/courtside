@@ -154,6 +154,7 @@ def run_gpu_tracking(
     pre_shot_s: float = 2.0,
     post_result_s: float = 1.5,
     flight_fallback_s: float = 1.8,
+    require_complete_player_id: bool = True,
 ) -> dict[str, Any]:
     """Run Job 2 tracking pipeline over every error in ``manifest``.
 
@@ -165,6 +166,11 @@ def run_gpu_tracking(
     ``state != "observed"`` has ``x_px=None, y_px=None``, and internal Kalman
     predictions are excluded from exported JSON.
     """
+    if require_complete_player_id:
+        from ..tenniserror_schema import validate_singles_player_identification
+
+        validate_singles_player_identification(manifest)
+
     src = Path(source_video)
     root = Path(out_dir)
     tracking_dir = root / "tracking"

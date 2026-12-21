@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from courtside.tenniserror_schema import (
     ClipFlagReason,
     ClipQAStatus,
+    SinglesPlayerIdentification,
     TennisError7Tap,
     TrackedPlayerProfile,
 )
@@ -111,7 +112,11 @@ class JobOptions(BaseModel):
     )
     tracked_player: TrackedPlayerProfile | None = Field(
         default=None,
-        description="Optional tracked-player identity profile (shirt color + handedness).",
+        description="Tracked-player identity profile (shirt, shorts, headwear, handedness, opponent outfit).",
+    )
+    player_identification: SinglesPlayerIdentification | None = Field(
+        default=None,
+        description="Strict TEM 4-step Singles Player Identification payload (required before gpu_track charting).",
     )
     manifest_key: str | None = Field(
         default=None,
@@ -171,11 +176,41 @@ class JobOptions(BaseModel):
                 argv += ["--allow-download"]
             elif self.allow_clip_download is False:
                 argv += ["--no-download"]
-            if self.tracked_player is not None:
+            if self.player_identification is not None:
+                pid = self.player_identification
                 argv += [
-                    "--tracked-shirt", self.tracked_player.shirt_color,
-                    "--tracked-hand", self.tracked_player.handedness,
+                    "--player-name", pid.player_name,
+                    "--tracked-shirt", pid.shirt,
+                    "--player-shorts", pid.shorts,
+                    "--player-headwear", pid.headwear,
+                    "--tracked-hand", pid.handedness,
+                    "--opponent-shirt", pid.opponent.shirt,
+                    "--opponent-headwear", pid.opponent.headwear,
                 ]
+                if pid.match_date:
+                    argv += ["--match-date", pid.match_date]
+                if pid.opponent.name:
+                    argv += ["--opponent-name", pid.opponent.name]
+            elif self.tracked_player is not None:
+                tp = self.tracked_player
+                argv += [
+                    "--tracked-shirt", tp.shirt_color,
+                    "--tracked-hand", tp.handedness,
+                ]
+                if tp.player_name or tp.display_name:
+                    argv += ["--player-name", tp.player_name or tp.display_name]
+                if tp.shorts_color:
+                    argv += ["--player-shorts", tp.shorts_color]
+                if tp.headwear:
+                    argv += ["--player-headwear", tp.headwear]
+                if tp.match_date:
+                    argv += ["--match-date", tp.match_date]
+                if tp.opponent_shirt_color:
+                    argv += ["--opponent-shirt", tp.opponent_shirt_color]
+                if tp.opponent_headwear:
+                    argv += ["--opponent-headwear", tp.opponent_headwear]
+                if tp.opponent_name:
+                    argv += ["--opponent-name", tp.opponent_name]
             argv += ["--", video]
             return argv
 

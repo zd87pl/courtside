@@ -26,6 +26,14 @@ import numpy as np
 
 from ..pose import CONF_MIN, L_HIP, L_SHO, L_WRI, R_HIP, R_SHO, R_WRI, torso_len
 
+_NOSE = 0
+_L_EYE = 1
+_R_EYE = 2
+_L_EAR = 3
+_R_EAR = 4
+_L_KNE = 13
+_R_KNE = 14
+
 Handedness = Literal["left", "right"]
 
 # Canonical shirt color reference descriptors in OpenCV LAB space (L, a, b in 0..255)
@@ -48,13 +56,22 @@ _COLOR_PROFILES: dict[str, dict[str, Any]] = {
 
 @dataclass(frozen=True)
 class ShirtDescriptor:
-    """Compact LAB + HSV color descriptor of a player's upper torso."""
+    """Compact LAB + HSV color descriptor of a player's clothing region."""
 
     lab_median: tuple[float, float, float]
     hsv_median: tuple[float, float, float]
     hsv_hist: np.ndarray  # normalized 2D (H x S) histogram
     pixel_count: int
-    source: str  # "torso_polygon" | "bbox_fallback"
+    source: str  # "torso_polygon" | "shorts_polygon" | "head_region" | "bbox_fallback"
+
+
+@dataclass(frozen=True)
+class OutfitDescriptor:
+    """Multi-part TEM clothing descriptor (shirt, shorts/skirt, headwear)."""
+
+    shirt: ShirtDescriptor | None = None
+    shorts: ShirtDescriptor | None = None
+    headwear: ShirtDescriptor | None = None
 
 
 @dataclass
@@ -84,6 +101,9 @@ class IdentityMatch:
     observed_handedness: Handedness | None = None
     handedness_confidence: float = 0.0
     shirt_descriptor: ShirtDescriptor | None = None
+    shorts_score_tracked: float | None = None
+    headwear_score_tracked: float | None = None
+    headwear_score_opponent: float | None = None
 
 
 @dataclass
@@ -162,20 +182,15 @@ def _torso_mask(
     return mask, "bbox_fallback"
 
 
-def extract_shirt_descriptor(
+def _descriptor_from_mask(
     frame_bgr: np.ndarray,
-    bbox: tuple[float, float, float, float],
-    kpts: np.ndarray | None = None,
+    mask: np.ndarray,
+    source: str,
+    *,
+    min_pixels: int = 16,
 ) -> ShirtDescriptor | None:
-    """Extract LAB/HSV shirt descriptor from upper torso region."""
-    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
-        return None
-    res = _torso_mask(frame_bgr.shape, bbox, kpts)
-    if res is None:
-        return None
-    mask, source = res
     ys, xs = np.nonzero(mask)
-    if len(xs) < 16:
+    if len(xs) < min_pixels:
         return None
 
     lab_img = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
@@ -198,6 +213,169 @@ def extract_shirt_descriptor(
         pixel_count=int(len(xs)),
         source=source,
     )
+
+
+def extract_shirt_descriptor(
+    frame_bgr: np.ndarray,
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> ShirtDescriptor | None:
+    """Extract LAB/HSV shirt descriptor from upper torso region."""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return None
+    res = _torso_mask(frame_bgr.shape, bbox, kpts)
+    if res is None:
+        return None
+    mask, source = res
+    return _descriptor_from_mask(frame_bgr, mask, source, min_pixels=16)
+
+
+def _shorts_mask(
+    frame_shape: tuple[int, ...],
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> tuple[np.ndarray, str] | None:
+    """Return binary lower-body (shorts/skirt) mask + source label."""
+    fh, fw = frame_shape[:2]
+    mask = np.zeros((fh, fw), dtype=np.uint8)
+
+    if kpts is not None and kpts.shape[0] >= 15:
+        pts_idx = (L_HIP, R_HIP, _R_KNE, _L_KNE)
+        if all(float(kpts[i, 2]) >= CONF_MIN for i in pts_idx):
+            poly = np.array(
+                [[float(kpts[i, 0]), float(kpts[i, 1])] for i in pts_idx],
+                dtype=np.float32,
+            )
+            center = poly.mean(axis=0)
+            shrunk = center + 0.78 * (poly - center)
+            shrunk[:, 0] = np.clip(shrunk[:, 0], 0, fw - 1)
+            shrunk[:, 1] = np.clip(shrunk[:, 1], 0, fh - 1)
+            cv2.fillConvexPoly(mask, shrunk.astype(np.int32), 255)
+            if int(np.count_nonzero(mask)) >= 16:
+                return mask, "shorts_polygon"
+
+    x1, y1, x2, y2 = bbox
+    bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+    if bw < 6.0 or bh < 10.0:
+        return None
+    sx1 = int(np.clip(x1 + 0.22 * bw, 0, fw - 1))
+    sx2 = int(np.clip(x1 + 0.78 * bw, sx1 + 1, fw))
+    sy1 = int(np.clip(y1 + 0.52 * bh, 0, fh - 1))
+    sy2 = int(np.clip(y1 + 0.78 * bh, sy1 + 1, fh))
+    if sx2 <= sx1 or sy2 <= sy1:
+        return None
+    mask[sy1:sy2, sx1:sx2] = 255
+    if int(np.count_nonzero(mask)) < 12:
+        return None
+    return mask, "bbox_fallback"
+
+
+def extract_shorts_descriptor(
+    frame_bgr: np.ndarray,
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> ShirtDescriptor | None:
+    """Extract LAB/HSV shorts/skirt descriptor from lower-body region."""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return None
+    res = _shorts_mask(frame_bgr.shape, bbox, kpts)
+    if res is None:
+        return None
+    mask, source = res
+    return _descriptor_from_mask(frame_bgr, mask, source, min_pixels=12)
+
+
+def _headwear_mask(
+    frame_shape: tuple[int, ...],
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> tuple[np.ndarray, str] | None:
+    """Return binary head/crown mask for hat colour vs 'no hat' matching."""
+    fh, fw = frame_shape[:2]
+    mask = np.zeros((fh, fw), dtype=np.uint8)
+
+    x1, y1, x2, y2 = bbox
+    bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+    if bw < 6.0 or bh < 10.0:
+        return None
+
+    hx1 = int(np.clip(x1 + 0.25 * bw, 0, fw - 1))
+    hx2 = int(np.clip(x1 + 0.75 * bw, hx1 + 1, fw))
+    hy1 = int(np.clip(y1, 0, fh - 1))
+    hy2 = int(np.clip(y1 + 0.16 * bh, hy1 + 1, fh))
+
+    if kpts is not None and kpts.shape[0] >= 5:
+        head_pts = [kpts[i, :2] for i in (_NOSE, _L_EYE, _R_EYE, _L_EAR, _R_EAR) if float(kpts[i, 2]) >= CONF_MIN]
+        if head_pts:
+            mean_x = float(np.mean([p[0] for p in head_pts]))
+            min_y = float(np.min([p[1] for p in head_pts]))
+            half_w = max(4.0, 0.22 * bw)
+            crown_h = max(4.0, 0.12 * bh)
+            khx1 = int(np.clip(mean_x - half_w, 0, fw - 1))
+            khx2 = int(np.clip(mean_x + half_w, khx1 + 1, fw))
+            khy1 = int(np.clip(min_y - crown_h, 0, fh - 1))
+            khy2 = int(np.clip(min_y + 0.02 * bh, khy1 + 1, fh))
+            if khx2 > khx1 and khy2 > khy1:
+                mask[khy1:khy2, khx1:khx2] = 255
+                if int(np.count_nonzero(mask)) >= 8:
+                    return mask, "head_region"
+
+    if hx2 <= hx1 or hy2 <= hy1:
+        return None
+    mask[hy1:hy2, hx1:hx2] = 255
+    if int(np.count_nonzero(mask)) < 8:
+        return None
+    return mask, "bbox_fallback"
+
+
+def extract_headwear_descriptor(
+    frame_bgr: np.ndarray,
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> ShirtDescriptor | None:
+    """Extract LAB/HSV descriptor from head/crown region for headwear matching."""
+    if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+        return None
+    res = _headwear_mask(frame_bgr.shape, bbox, kpts)
+    if res is None:
+        return None
+    mask, source = res
+    return _descriptor_from_mask(frame_bgr, mask, source, min_pixels=8)
+
+
+def extract_outfit_descriptor(
+    frame_bgr: np.ndarray,
+    bbox: tuple[float, float, float, float],
+    kpts: np.ndarray | None = None,
+) -> OutfitDescriptor:
+    """Extract full TEM multi-part outfit descriptor (shirt, shorts, headwear)."""
+    return OutfitDescriptor(
+        shirt=extract_shirt_descriptor(frame_bgr, bbox, kpts),
+        shorts=extract_shorts_descriptor(frame_bgr, bbox, kpts),
+        headwear=extract_headwear_descriptor(frame_bgr, bbox, kpts),
+    )
+
+
+def _score_headwear_against_choice(
+    desc: ShirtDescriptor,
+    choice: str | None,
+) -> float:
+    """Score a head-region descriptor against a TEM HeadwearChoice ('no hat' or colour)."""
+    if not choice:
+        return 0.5
+    norm = " ".join(str(choice).strip().lower().split())
+    if norm in ("no hat", "no_hat", "no-hat"):
+        L, _a, _b = desc.lab_median
+        H, S, V = desc.hsv_median
+        if L >= 205.0 and S <= 45.0 and V >= 205.0:
+            return 0.15
+        if (6.0 <= H <= 26.0) and (S <= 135.0) and (40.0 <= V <= 205.0):
+            return 0.84
+        if S >= 85.0 and V >= 55.0:
+            hat_likelihood = float(np.clip((S - 60.0) / 130.0, 0.45, 0.88))
+            return float(np.clip(1.0 - hat_likelihood, 0.12, 0.55))
+        return 0.80
+    return _score_color_against_name(desc, norm)
 
 
 def _score_color_against_name(
@@ -406,7 +584,16 @@ def _short_label(player_id: str, shirt_color: str | None, handedness: Handedness
 
 
 class IdentityMatcher:
-    """Appearance + handedness persistent identity resolver across end changes."""
+    """Multi-part clothing + handedness persistent identity resolver across end changes.
+
+    Matches tracked player vs opponent using TEM Singles Player Identification:
+      - Tracked player: shirt + shorts (shorts/skirt) + headwear (colour or "no hat")
+      - Opponent: opponent.shirt + opponent.headwear (colour or "no hat")
+      - Handedness: conflict check against TrackedPlayerProfile.handedness
+
+    Never assumes near/far court end. Marks ambiguous or conflicting outfits as
+    uncertain=True (player_id=None) rather than guessing.
+    """
 
     def __init__(
         self,
@@ -420,13 +607,41 @@ class IdentityMatcher:
     ) -> None:
         self.profile = profile
         self.tracked_id: str = str(_profile_attr(profile, "player_id", "tracked_player"))
-        self.tracked_color: str = str(_profile_attr(profile, "shirt_color", ""))
+        self.player_name: str | None = (
+            _profile_attr(profile, "player_name", None)
+            or _profile_attr(profile, "display_name", None)
+        )
+        self.tracked_color: str = str(
+            _profile_attr(profile, "shirt_color", None)
+            or _profile_attr(profile, "shirt", "")
+        )
+        self.tracked_shorts: str | None = (
+            _profile_attr(profile, "shorts_color", None)
+            or _profile_attr(profile, "shorts", None)
+        )
+        self.tracked_headwear: str | None = _profile_attr(profile, "headwear", None)
         self.tracked_hsv_range = _profile_attr(profile, "shirt_color_hsv_range", None)
         self.tracked_hand: Handedness | None = _profile_attr(profile, "handedness", None)
 
+        opp_obj = _profile_attr(profile, "opponent", None)
         self.opponent_id: str = "opponent"
-        self.opponent_color: str | None = _profile_attr(profile, "opponent_shirt_color", None)
-        self.opponent_hand: Handedness | None = _profile_attr(profile, "opponent_handedness", None)
+        self.opponent_name: str | None = (
+            _profile_attr(profile, "opponent_name", None)
+            or (_profile_attr(opp_obj, "name", None) if opp_obj is not None else None)
+        )
+        self.opponent_color: str | None = (
+            _profile_attr(profile, "opponent_shirt_color", None)
+            or _profile_attr(profile, "opponent_shirt", None)
+            or (_profile_attr(opp_obj, "shirt", None) if opp_obj is not None else None)
+        )
+        self.opponent_headwear: str | None = (
+            _profile_attr(profile, "opponent_headwear", None)
+            or (_profile_attr(opp_obj, "headwear", None) if opp_obj is not None else None)
+        )
+        self.opponent_hand: Handedness | None = (
+            _profile_attr(profile, "opponent_handedness", None)
+            or (_profile_attr(opp_obj, "handedness", None) if opp_obj is not None else None)
+        )
 
         self.min_color_score = float(min_color_score)
         self.min_color_margin = float(min_color_margin)
@@ -437,8 +652,15 @@ class IdentityMatcher:
         # Rolling high-confidence appearance prototypes retained across changeovers
         self._tracked_samples: list[ShirtDescriptor] = []
         self._opponent_samples: list[ShirtDescriptor] = []
+        self._tracked_shorts_samples: list[ShirtDescriptor] = []
+        self._tracked_headwear_samples: list[ShirtDescriptor] = []
+        self._opponent_headwear_samples: list[ShirtDescriptor] = []
         # Ephemeral spatial track -> match mapping reset at downtime/changeover boundaries
         self._spatial_matches: dict[int, IdentityMatch] = {}
+
+    @property
+    def _has_multipart_outfit(self) -> bool:
+        return bool(self.tracked_shorts or self.tracked_headwear or self.opponent_headwear)
 
     @property
     def tracked_prototype(self) -> ShirtDescriptor | None:
@@ -452,15 +674,31 @@ class IdentityMatcher:
         """Clear spatial track IDs at point/downtime/changeover boundaries.
 
         Retains rolling high-confidence appearance prototypes so players are
-        re-identified purely by shirt color + handedness when play resumes.
+        re-identified purely by clothing + handedness when play resumes.
         """
         self._spatial_matches.clear()
 
-    def _update_prototype(self, role: Literal["tracked", "opponent"], desc: ShirtDescriptor) -> None:
+    def _update_prototype(
+        self,
+        role: Literal["tracked", "opponent"],
+        desc: ShirtDescriptor,
+        *,
+        shorts_desc: ShirtDescriptor | None = None,
+        headwear_desc: ShirtDescriptor | None = None,
+    ) -> None:
         bucket = self._tracked_samples if role == "tracked" else self._opponent_samples
         bucket.append(desc)
         if len(bucket) > self.max_prototype_samples:
             del bucket[0 : len(bucket) - self.max_prototype_samples]
+        if role == "tracked" and shorts_desc is not None:
+            self._tracked_shorts_samples.append(shorts_desc)
+            if len(self._tracked_shorts_samples) > self.max_prototype_samples:
+                del self._tracked_shorts_samples[0 : len(self._tracked_shorts_samples) - self.max_prototype_samples]
+        if headwear_desc is not None:
+            hb = self._tracked_headwear_samples if role == "tracked" else self._opponent_headwear_samples
+            hb.append(headwear_desc)
+            if len(hb) > self.max_prototype_samples:
+                del hb[0 : len(hb) - self.max_prototype_samples]
 
     def _color_score_role(
         self, desc: ShirtDescriptor, role: Literal["tracked", "opponent"]
@@ -479,15 +717,82 @@ class IdentityMatcher:
         proto_score = _score_against_prototype(desc, proto)
         return float(0.60 * profile_score + 0.40 * proto_score)
 
+    def _outfit_scores(
+        self,
+        shirt_desc: ShirtDescriptor,
+        shorts_desc: ShirtDescriptor | None,
+        headwear_desc: ShirtDescriptor | None,
+    ) -> tuple[float, float, float | None, float | None, float | None]:
+        """Compute weighted multi-part outfit scores for tracked player and opponent."""
+        s_tracked_shirt = self._color_score_role(shirt_desc, "tracked")
+        s_opp_shirt = (
+            self._color_score_role(shirt_desc, "opponent")
+            if self.opponent_color
+            else max(0.0, 1.0 - s_tracked_shirt)
+        )
+
+        shorts_score_tracked: float | None = None
+        head_score_tracked: float | None = None
+        head_score_opp: float | None = None
+
+        use_shorts = bool(self.tracked_shorts and shorts_desc is not None)
+        use_headwear = bool(
+            (self.tracked_headwear or self.opponent_headwear) and headwear_desc is not None
+        )
+
+        if not use_shorts and not use_headwear:
+            return s_tracked_shirt, s_opp_shirt, None, None, None
+
+        w_shirt = 0.45
+        w_shorts = 0.30 if use_shorts else 0.0
+        w_head = 0.25 if use_headwear else 0.0
+        w_sum = w_shirt + w_shorts + w_head
+        w_shirt /= w_sum
+        w_shorts /= w_sum
+        w_head /= w_sum
+
+        s_tracked = w_shirt * s_tracked_shirt
+        s_opp = w_shirt * s_opp_shirt
+
+        if use_shorts and shorts_desc is not None:
+            shorts_score_tracked = _score_color_against_name(shorts_desc, self.tracked_shorts)
+            s_tracked += w_shorts * shorts_score_tracked
+            opp_shorts_neutral = 0.40 if shorts_score_tracked >= 0.65 else max(0.45, 1.0 - shorts_score_tracked)
+            s_opp += w_shorts * opp_shorts_neutral
+
+        if use_headwear and headwear_desc is not None:
+            head_score_tracked = (
+                _score_headwear_against_choice(headwear_desc, self.tracked_headwear)
+                if self.tracked_headwear
+                else 0.50
+            )
+            head_score_opp = (
+                _score_headwear_against_choice(headwear_desc, self.opponent_headwear)
+                if self.opponent_headwear
+                else max(0.0, 1.0 - head_score_tracked)
+            )
+            s_tracked += w_head * head_score_tracked
+            s_opp += w_head * head_score_opp
+
+        return (
+            float(np.clip(s_tracked, 0.0, 1.0)),
+            float(np.clip(s_opp, 0.0, 1.0)),
+            round(shorts_score_tracked, 4) if shorts_score_tracked is not None else None,
+            round(head_score_tracked, 4) if head_score_tracked is not None else None,
+            round(head_score_opp, 4) if head_score_opp is not None else None,
+        )
+
     def match_track(
         self,
         track_id: int,
         descriptors: Sequence[ShirtDescriptor],
         *,
+        shorts_descriptors: Sequence[ShirtDescriptor] | None = None,
+        headwear_descriptors: Sequence[ShirtDescriptor] | None = None,
         observed_handedness: Handedness | None = None,
         handedness_confidence: float = 0.0,
     ) -> IdentityMatch:
-        """Match a single spatial track using shirt color + handedness."""
+        """Match a single spatial track using multi-part clothing + handedness."""
         blended = _blend_descriptors(descriptors)
         if blended is None:
             match = IdentityMatch(
@@ -496,7 +801,7 @@ class IdentityMatcher:
                 role="uncertain",
                 confidence=0.0,
                 uncertain=True,
-                reason="no_torso_appearance",
+                reason="missing_appearance_descriptor",
                 color_score_tracked=0.0,
                 color_score_opponent=0.0,
                 observed_handedness=observed_handedness,
@@ -506,36 +811,44 @@ class IdentityMatcher:
             self._spatial_matches[track_id] = match
             return match
 
-        s_tracked = self._color_score_role(blended, "tracked")
-        s_opp = (
-            self._color_score_role(blended, "opponent")
-            if self.opponent_color or self.opponent_prototype is not None
-            else (1.0 - s_tracked)
+        blended_shorts = _blend_descriptors(shorts_descriptors or [])
+        blended_head = _blend_descriptors(headwear_descriptors or [])
+
+        s_tracked, s_opp, s_shorts_t, s_head_t, s_head_o = self._outfit_scores(
+            blended, blended_shorts, blended_head
         )
 
         best_role: Literal["tracked", "opponent"] = "tracked" if s_tracked >= s_opp else "opponent"
         best_score = max(s_tracked, s_opp)
         margin = abs(s_tracked - s_opp)
 
-        # Ambiguity check on jersey color
+        # Ambiguity check on clothing appearance
         if best_score < self.min_color_score or margin < self.min_color_margin:
+            ambig_reason = (
+                "ambiguous_outfit"
+                if (blended_shorts is not None or blended_head is not None) and self._has_multipart_outfit
+                else "ambiguous_shirt_color"
+            )
             match = IdentityMatch(
                 track_id=track_id,
                 player_id=None,
                 role="uncertain",
                 confidence=round(float(min(0.45, best_score * 0.6)), 4),
                 uncertain=True,
-                reason="ambiguous_shirt_color",
+                reason=ambig_reason,
                 color_score_tracked=round(s_tracked, 4),
                 color_score_opponent=round(s_opp, 4),
                 observed_handedness=observed_handedness,
                 handedness_confidence=round(handedness_confidence, 4),
                 shirt_descriptor=blended,
+                shorts_score_tracked=s_shorts_t,
+                headwear_score_tracked=s_head_t,
+                headwear_score_opponent=s_head_o,
             )
             self._spatial_matches[track_id] = match
             return match
 
-        # Conflict check: shirt color says Player A, handedness strongly disagrees -> abstain!
+        # Conflict check: clothing says Player A, handedness strongly disagrees -> abstain!
         expected_hand = self.tracked_hand if best_role == "tracked" else self.opponent_hand
         if (
             expected_hand is not None
@@ -555,23 +868,34 @@ class IdentityMatcher:
                 observed_handedness=observed_handedness,
                 handedness_confidence=round(handedness_confidence, 4),
                 shirt_descriptor=blended,
+                shorts_score_tracked=s_shorts_t,
+                headwear_score_tracked=s_head_t,
+                headwear_score_opponent=s_head_o,
             )
             self._spatial_matches[track_id] = match
             return match
 
-        # Combine color confidence + margin + handedness agreement bonus
+        # Combine clothing confidence + margin + handedness agreement bonus
         conf = 0.60 * best_score + 0.30 * min(1.0, margin / 0.45)
         if expected_hand is not None and observed_handedness == expected_hand:
             conf += 0.10 * handedness_confidence
         conf = float(np.clip(conf, 0.0, 0.99))
 
         pid = self.tracked_id if best_role == "tracked" else self.opponent_id
-        reason = "color_and_handedness_match" if (
-            expected_hand is not None and observed_handedness == expected_hand
-        ) else "shirt_color_match"
+        if expected_hand is not None and observed_handedness == expected_hand:
+            reason = "color_and_handedness_match"
+        elif self._has_multipart_outfit and (s_shorts_t is not None or s_head_t is not None):
+            reason = "outfit_match"
+        else:
+            reason = "shirt_color_match"
 
         if conf >= self.prototype_update_min_conf:
-            self._update_prototype(best_role, blended)
+            self._update_prototype(
+                best_role,
+                blended,
+                shorts_desc=blended_shorts,
+                headwear_desc=blended_head,
+            )
 
         match = IdentityMatch(
             track_id=track_id,
@@ -585,6 +909,9 @@ class IdentityMatcher:
             observed_handedness=observed_handedness,
             handedness_confidence=round(handedness_confidence, 4),
             shirt_descriptor=blended,
+            shorts_score_tracked=s_shorts_t,
+            headwear_score_tracked=s_head_t,
+            headwear_score_opponent=s_head_o,
         )
         self._spatial_matches[track_id] = match
         return match
@@ -609,19 +936,79 @@ class IdentityMatcher:
 
         matches: dict[int, IdentityMatch] = {}
         for tid, t_dets in sorted(by_track.items()):
-            descs: list[ShirtDescriptor] = []
+            shirt_descs: list[ShirtDescriptor] = []
+            shorts_descs: list[ShirtDescriptor] = []
+            head_descs: list[ShirtDescriptor] = []
             for d in t_dets:
                 if 0 <= d.frame_idx < len(frames):
-                    desc = extract_shirt_descriptor(frames[d.frame_idx], d.bbox, d.kpts)
-                    if desc is not None:
-                        descs.append(desc)
+                    frame = frames[d.frame_idx]
+                    sd = extract_shirt_descriptor(frame, d.bbox, d.kpts)
+                    if sd is not None:
+                        shirt_descs.append(sd)
+                    if self.tracked_shorts:
+                        shd = extract_shorts_descriptor(frame, d.bbox, d.kpts)
+                        if shd is not None:
+                            shorts_descs.append(shd)
+                    if self.tracked_headwear or self.opponent_headwear:
+                        hd = extract_headwear_descriptor(frame, d.bbox, d.kpts)
+                        if hd is not None:
+                            head_descs.append(hd)
             obs_hand, hand_conf, _n = estimate_handedness(t_dets, ball_observations=ball_observations)
             matches[tid] = self.match_track(
                 tid,
-                descs,
+                shirt_descs,
+                shorts_descriptors=shorts_descs or None,
+                headwear_descriptors=head_descs or None,
                 observed_handedness=obs_hand,
                 handedness_confidence=hand_conf,
             )
+
+        # Pairwise conflict honesty check: in singles, two simultaneous tracks on court
+        # cannot both be the same player with indistinguishable outfit scores.
+        for role_check in ("tracked", "opponent"):
+            claiming = [
+                tid for tid, m in matches.items()
+                if not m.uncertain and m.role == role_check
+            ]
+            if len(claiming) >= 2:
+                frame_sets = {
+                    tid: {d.frame_idx for d in by_track[tid]} for tid in claiming
+                }
+                has_overlap = any(
+                    bool(frame_sets[a] & frame_sets[b])
+                    for idx, a in enumerate(claiming)
+                    for b in claiming[idx + 1 :]
+                )
+                if has_overlap:
+                    score_key = (
+                        (lambda m: m.color_score_tracked)
+                        if role_check == "tracked"
+                        else (lambda m: m.color_score_opponent)
+                    )
+                    ranked = sorted(claiming, key=lambda tid: score_key(matches[tid]), reverse=True)
+                    top_s = score_key(matches[ranked[0]])
+                    second_s = score_key(matches[ranked[1]])
+                    if (top_s - second_s) < self.min_color_margin:
+                        for tid in claiming:
+                            m = matches[tid]
+                            ambig = IdentityMatch(
+                                track_id=m.track_id,
+                                player_id=None,
+                                role="uncertain",
+                                confidence=round(min(0.40, m.confidence * 0.5), 4),
+                                uncertain=True,
+                                reason="conflicting_outfit_ambiguous",
+                                color_score_tracked=m.color_score_tracked,
+                                color_score_opponent=m.color_score_opponent,
+                                observed_handedness=m.observed_handedness,
+                                handedness_confidence=m.handedness_confidence,
+                                shirt_descriptor=m.shirt_descriptor,
+                                shorts_score_tracked=m.shorts_score_tracked,
+                                headwear_score_tracked=m.headwear_score_tracked,
+                                headwear_score_opponent=m.headwear_score_opponent,
+                            )
+                            matches[tid] = ambig
+                            self._spatial_matches[tid] = ambig
 
         frame_h = frames[0].shape[0] if frames else None
         out_obs: list[PlayerTrackObservation] = []
@@ -630,9 +1017,9 @@ class IdentityMatcher:
             m = matches[tid]
             side = _infer_court_side(d.bbox, d.kpts, frame_h=frame_h, court_cal=court_cal)
             if m.role == "tracked":
-                label = _short_label(self.tracked_id, self.tracked_color, self.tracked_hand)
+                label = _short_label(self.player_name or self.tracked_id, self.tracked_color, self.tracked_hand)
             elif m.role == "opponent":
-                label = _short_label(self.opponent_id, self.opponent_color, self.opponent_hand)
+                label = _short_label(self.opponent_name or self.opponent_id, self.opponent_color, self.opponent_hand)
             else:
                 label = f"? ({m.reason})"
             out_obs.append(

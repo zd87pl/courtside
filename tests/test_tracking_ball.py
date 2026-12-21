@@ -518,7 +518,16 @@ def test_analyze_cli_passes_ball_model_to_run_gpu_tracking(tmp_path: Path, monke
     manifest = ChartedMatchManifest(
         match_id="m1",
         video_filename="match.mp4",
-        tracked_player=TrackedPlayerProfile(player_id="p1", shirt_color="blue", handedness="right"),
+        tracked_player=TrackedPlayerProfile(
+            player_id="p1",
+            player_name="Alex Rivera",
+            shirt_color="blue",
+            shorts_color="white",
+            headwear="no hat",
+            handedness="right",
+            opponent_shirt_color="black",
+            opponent_headwear="white",
+        ),
         expected_error_count=1,
         errors=[ChartedErrorInput(error_id="err_01", player_id="p1", t_contact_s=1.0, t_result_s=2.0, taps=taps)],
     )
