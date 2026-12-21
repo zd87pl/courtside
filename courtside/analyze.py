@@ -328,6 +328,7 @@ def _attach_chart(
     flight_s: float | None = None,
     allow_clip_download: bool = False,
     device: str = "auto",
+    ball_model: Path | None = None,
     tracked_shirt: str | None = None,
     tracked_hand: str | None = None,
     clip_crf: int = 18,
@@ -482,7 +483,7 @@ def _attach_chart(
         try:
             from .tracking import run_gpu_tracking
 
-            run_gpu_tracking(manifest, video, out_dir, device=device)
+            run_gpu_tracking(manifest, video, out_dir, device=device, model_weights=ball_model)
         except Exception as e:
             _log(f"  ! GPU tracking failed ({type(e).__name__}: {e}) - continuing with Job 1 outputs")
         else:
@@ -656,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="TennisError Job 2: run GPU ball/court/player tracking after chart attach")
     p.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default="auto",
                    help="compute device for --gpu-track (default: auto)")
+    p.add_argument("--ball-model", type=Path, default=None, metavar="ONNX",
+                   help="TrackNetV4 ONNX model weights for --gpu-track "
+                        "(overrides $COURTSIDE_TRACKNET_ONNX / $COURTSIDE_TRACKNET_WEIGHTS / auto-discovery)")
     p.add_argument("--tracked-shirt", default=None, metavar="COLOR",
                    help="tracked player shirt color override (required/used for CSV manifests)")
     p.add_argument("--tracked-hand", choices=("left", "right"), default=None,
@@ -750,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
             flight_s=args.clip_flight,
             allow_clip_download=args.allow_clip_download,
             device=args.device,
+            ball_model=args.ball_model.expanduser().resolve() if args.ball_model else None,
             tracked_shirt=args.tracked_shirt,
             tracked_hand=args.tracked_hand,
             clip_crf=args.clip_crf,

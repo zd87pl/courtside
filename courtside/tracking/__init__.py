@@ -19,10 +19,13 @@ import cv2
 import numpy as np
 
 from .ball_tracker import (
+    DEFAULT_TRACKNET_ONNX_PATH,
     BallDetectorBackend,
     BallObservation,
+    TrackNetONNXBackend,
     create_ball_backend,
     detect_ball_events,
+    resolve_ball_model_path,
     track_ball_sequence,
 )
 from .court_geom import (
@@ -145,6 +148,7 @@ def run_gpu_tracking(
     *,
     device: str = "auto",
     model_weights: str | Path | None = None,
+    ball_model: str | Path | None = None,
     manual_corners: Sequence[tuple[float, float]] | None = None,
     ball_backend: BallDetectorBackend | None = None,
     pre_shot_s: float = 2.0,
@@ -170,7 +174,8 @@ def run_gpu_tracking(
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_device = resolve_device(device)
-    backend = ball_backend or create_ball_backend(model_weights, fallback_on_missing=True)
+    explicit_model = ball_model if ball_model is not None else model_weights
+    backend = ball_backend or create_ball_backend(explicit_model, fallback_on_missing=True)
     matcher = IdentityMatcher(manifest.tracked_player)
 
     results: list[dict[str, Any]] = []
@@ -347,10 +352,12 @@ __all__ = [
     "BallDetectorBackend",
     "BallObservation",
     "CourtCalibration",
+    "DEFAULT_TRACKNET_ONNX_PATH",
     "DeviceName",
     "IdentityMatcher",
     "PersonDetection",
     "PointEventInput",
+    "TrackNetONNXBackend",
     "associate_person_detections",
     "build_7tap_measurement",
     "classify_bounce",
@@ -358,6 +365,7 @@ __all__ = [
     "detect_ball_events",
     "detect_court_calibration",
     "render_evidence_clip",
+    "resolve_ball_model_path",
     "resolve_device",
     "run_gpu_tracking",
     "segment_points",

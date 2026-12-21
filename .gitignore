@@ -30,11 +30,16 @@ node_modules/
 fly.deploy.*.toml
 
 # Private footage and downloaded model weights are not source code.
+weights/
+demo_media/
 *.mp4
 *.mov
 *.MOV
 *.mkv
 *.pt
+*.onnx
+*.keras
+*.h5
 
 # Database backups and erasure manifests contain customer data.
 backups/

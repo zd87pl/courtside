@@ -91,6 +91,25 @@ class JobStopped(RuntimeError):
     pass
 
 
+class InvalidJob(ValueError):
+    """Raised when a job fails pre-flight validation before pipeline execution."""
+
+
+def _resolve_job_type(job: dict, options: dict | JobOptions | None = None) -> str:
+    """Resolve effective job_type from options and job row without downgrading non-VLM jobs."""
+    if isinstance(options, JobOptions):
+        opt_type = options.job_type
+    else:
+        raw_opts = options if options is not None else job.get("options")
+        opt_type = raw_opts.get("job_type") if isinstance(raw_opts, dict) else None
+    if isinstance(opt_type, str) and opt_type.strip() and opt_type.strip() != "vlm_analyze":
+        return opt_type.strip()
+    row_type = job.get("job_type")
+    if isinstance(row_type, str) and row_type.strip():
+        return row_type.strip()
+    return "vlm_analyze"
+
+
 class Lease:
     """Heartbeat independently of stdout, including during S3 transfers."""
     def __init__(self, job: dict):
@@ -136,6 +155,21 @@ class Lease:
 def _run_pipeline(job: dict, work: Path, lease: Lease) -> tuple[int, list[str], Progress]:
     s = settings()
     opts = JobOptions.model_validate(job["options"] or {})
+    job_type = _resolve_job_type(job, opts)
+    if job_type != opts.job_type:
+        opts = opts.model_copy(update={"job_type": job_type})
+    is_vlm = job_type == "vlm_analyze"
+    manifest_key = opts.manifest_key.strip() if opts.manifest_key is not None else ""
+    if not is_vlm:
+        if not manifest_key:
+            raise InvalidJob(f"{job_type} job requires manifest_key; refusing to enter VLM pipeline.")
+        allowed_prefixes = (
+            f"manifests/{job['account_id']}/{job['id']}/",
+            f"uploads/{job['account_id']}/{job['id']}/",
+        )
+        if not manifest_key.startswith(allowed_prefixes) or ".." in manifest_key.split("/"):
+            raise RuntimeError("Invalid manifest location for job")
+
     video = work / "source" / Path(job["video_key"]).name
     out_dir = work / "out"
     before = storage.head(job["video_key"])
@@ -145,19 +179,12 @@ def _run_pipeline(job: dict, work: Path, lease: Lease) -> tuple[int, list[str], 
         raise RuntimeError("Source changed during download")
     checkpoints.restore(job, work, after["etag"])
     lease.check()
-    is_vlm = opts.job_type == "vlm_analyze"
     manifest_path: str | None = None
-    if not is_vlm and opts.manifest_key:
-        allowed_prefixes = (
-            f"manifests/{job['account_id']}/{job['id']}/",
-            f"uploads/{job['account_id']}/{job['id']}/",
-        )
-        if not opts.manifest_key.startswith(allowed_prefixes) or ".." in opts.manifest_key.split("/"):
-            raise RuntimeError("Invalid manifest location for job")
+    if not is_vlm:
         m_dest = work / "input" / "chart_manifest.json"
-        storage.download(opts.manifest_key, m_dest, callback=lease.check)
+        storage.download(manifest_key, m_dest, callback=lease.check)
         manifest_path = str(m_dest)
-    if opts.job_type == "gpu_track":
+    if job_type == "gpu_track":
         try:
             from courtside.tracking import tracking_available
             if not tracking_available():
@@ -393,7 +420,7 @@ def process(job: dict) -> None:
     try:
         rc, lines, progress = _run_pipeline(job, work, lease)
         out_dir = work / "out"
-        job_type = job.get("job_type") or (job.get("options") or {}).get("job_type") or "vlm_analyze"
+        job_type = _resolve_job_type(job)
         if job_type == "chart_attach":
             required = ("session.json", "error_clips_qa.json")
         elif job_type == "gpu_track":
@@ -428,6 +455,11 @@ def process(job: dict) -> None:
             final = finish(status=state, phase=state, progress=lease.progress.pct,
                            error="Cancelled." if state == "cancelled" else "Job exceeded JOB_TIMEOUT_S.",
                            error_code=reason, log_tail=_tail(lease.lines))
+    except InvalidJob as e:
+        log.error("job %s rejected before pipeline start: %s", job_id, e)
+        final = finish(status="failed", phase="failed", progress=lease.progress.pct,
+                       error=str(e)[:1000], error_code="missing_manifest",
+                       log_tail=_tail(lease.lines))
     except Exception:
         log.exception("job %s crashed", job_id)
         final = finish(status="failed", phase="failed", progress=lease.progress.pct,

@@ -11,8 +11,9 @@ coordinates during occlusion, blur, or disappearance:
   from exported JSON (``to_dict()``).
 
 Supports:
-- ``TrackNetONNXBackend``: TrackNetV3-class temporal heatmap model via ONNX
-  Runtime when ``onnxruntime`` and a weights file are available.
+- ``TrackNetONNXBackend``: TrackNetV4 Type B temporal heatmap model via ONNX
+  Runtime (``(B, 9, 288, 512)`` RGB NCHW -> ``(B, 3, 288, 512)`` sigmoid
+  heatmaps) when ``onnxruntime`` and a weights file are available.
 - ``MotionColorFallbackBackend``: genuine OpenCV 3-frame double differencing
   fused with yellow/green HSV tennis-ball contour detection (works with zero
   external weights).
@@ -21,6 +22,7 @@ Supports:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol, Sequence, runtime_checkable
@@ -32,6 +34,52 @@ BallFrameState = Literal["observed", "occluded", "out_of_frame", "lost"]
 BallEventKind = Literal["bounce_candidate", "net_contact_candidate"]
 
 NET_Y_M = 23.77 / 2.0  # 11.885 m
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TRACKNET_ONNX_PATH = Path("weights/tracknetv4_type_b_tennis.onnx")
+ENV_TRACKNET_ONNX = "COURTSIDE_TRACKNET_ONNX"
+ENV_TRACKNET_WEIGHTS = "COURTSIDE_TRACKNET_WEIGHTS"
+_PROVIDER_PRIORITY = (
+    "CoreMLExecutionProvider",
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider",
+)
+
+
+def select_onnx_providers(available_providers: Sequence[str]) -> list[str]:
+    """Filter ONNX Runtime providers in TrackNetV4 priority order."""
+    avail = set(available_providers)
+    chosen = [p for p in _PROVIDER_PRIORITY if p in avail]
+    return chosen or ["CPUExecutionProvider"]
+
+
+def resolve_ball_model_path(weights_path: str | Path | None = None) -> Path | None:
+    """Resolve TrackNet ONNX model path with explicit precedence:
+
+    1. explicit ``weights_path`` argument (e.g. ``--ball-model``)
+    2. ``COURTSIDE_TRACKNET_ONNX`` environment variable
+    3. ``COURTSIDE_TRACKNET_WEIGHTS`` environment variable (backward-compat)
+    4. auto-discovered ``weights/tracknetv4_type_b_tennis.onnx`` if present
+    """
+    if weights_path is not None and str(weights_path).strip():
+        return Path(weights_path)
+
+    for env_name in (ENV_TRACKNET_ONNX, ENV_TRACKNET_WEIGHTS):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return Path(env_val)
+
+    default_path = Path(DEFAULT_TRACKNET_ONNX_PATH)
+    candidates = [default_path]
+    if not default_path.is_absolute():
+        repo_candidate = _REPO_ROOT / default_path
+        if repo_candidate != default_path:
+            candidates.append(repo_candidate)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def onnxruntime_available() -> bool:
@@ -159,24 +207,32 @@ class CallableBallBackend:
 
 
 class TrackNetONNXBackend:
-    """TrackNetV3-class temporal heatmap ball detector via ONNX Runtime.
+    """TrackNetV4 Type B temporal heatmap ball detector via ONNX Runtime.
 
-    Accepts a 3-frame temporal stack and decodes the peak heatmap response back
-    into native frame pixel coordinates. Fails cleanly when ``onnxruntime`` is
-    not installed or the supplied weights path does not exist.
+    Contract:
+      - Input: float32 ``(B, 9, 288, 512)`` in ``[0.0, 1.0]``, RGB channel order
+        with 3 consecutive frames stacked in NCHW (``frame0_RGB, frame1_RGB,
+        frame2_RGB``).
+      - Output: float32 ``(B, 3, 288, 512)`` sigmoid heatmaps, one per input
+        frame.
+
+    Processes video frames in 3-frame windows (padding trailing 1-2 frames with
+    the last frame and slicing valid outputs). Fails cleanly when
+    ``onnxruntime`` is not installed or the weights path does not exist.
     """
 
-    name = "tracknet_onnx"
+    name = "tracknetv4_onnx"
 
     def __init__(
         self,
-        weights_path: str | Path,
+        weights_path: str | Path | None = None,
         *,
         providers: Sequence[str] | None = None,
         input_width: int = 512,
         input_height: int = 288,
         heatmap_threshold: float = 0.5,
         temporal_frames: int = 3,
+        batch_size: int = 1,
     ) -> None:
         try:
             import onnxruntime as ort
@@ -186,7 +242,13 @@ class TrackNetONNXBackend:
                 "pip install 'courtside[tracking]') or use MotionColorFallbackBackend."
             ) from exc
 
-        path = Path(weights_path)
+        resolved = resolve_ball_model_path(weights_path)
+        if resolved is None:
+            raise FileNotFoundError(
+                f"TrackNet ONNX weights not found (checked --ball-model, "
+                f"${ENV_TRACKNET_ONNX}, ${ENV_TRACKNET_WEIGHTS}, and {DEFAULT_TRACKNET_ONNX_PATH})"
+            )
+        path = Path(resolved)
         if not path.is_file():
             raise FileNotFoundError(
                 f"TrackNet ONNX weights not found: {path}"
@@ -197,17 +259,13 @@ class TrackNetONNXBackend:
         self.input_height = int(input_height)
         self.heatmap_threshold = float(heatmap_threshold)
         self.temporal_frames = max(1, int(temporal_frames))
+        self.batch_size = max(1, int(batch_size))
 
         if providers is None:
-            avail = set(ort.get_available_providers())
-            chosen = [
-                p
-                for p in ("CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider")
-                if p in avail
-            ]
-            providers = chosen or ["CPUExecutionProvider"]
+            providers = select_onnx_providers(ort.get_available_providers())
+        self.providers = list(providers)
 
-        self.session = ort.InferenceSession(str(path), providers=list(providers))
+        self.session = ort.InferenceSession(str(path), providers=self.providers)
         inp = self.session.get_inputs()[0]
         self._input_name = inp.name
         self._input_shape = inp.shape
@@ -216,32 +274,68 @@ class TrackNetONNXBackend:
     def is_available(weights_path: str | Path | None = None) -> bool:
         if not onnxruntime_available():
             return False
-        if weights_path is None:
+        resolved = resolve_ball_model_path(weights_path)
+        if resolved is None:
             return False
-        return Path(weights_path).is_file()
+        return Path(resolved).is_file()
+
+    def _is_nchw(self) -> bool:
+        expected_c = 3 * self.temporal_frames
+        if len(self._input_shape) == 4:
+            if self._input_shape[1] in (expected_c, 3):
+                return True
+            if self._input_shape[3] == expected_c and self._input_shape[1] != expected_c:
+                return False
+        return True
+
+    def _preprocess_frame(self, frame: np.ndarray) -> np.ndarray:
+        if frame.ndim == 2:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+        else:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(
+            rgb, (self.input_width, self.input_height), interpolation=cv2.INTER_LINEAR
+        )
+        return resized.astype(np.float32) / 255.0
+
+    def _preprocess_window(self, window_frames: Sequence[np.ndarray]) -> np.ndarray:
+        if not window_frames:
+            raise ValueError("window_frames must be non-empty")
+        padded = list(window_frames[: self.temporal_frames])
+        while len(padded) < self.temporal_frames:
+            padded.append(padded[-1])
+        imgs = [self._preprocess_frame(f) for f in padded]
+        stacked = np.concatenate(imgs, axis=2)  # (H, W, 3*T) in RGB order
+        if self._is_nchw():
+            tensor = np.transpose(stacked, (2, 0, 1))  # (3*T, H, W)
+        else:
+            tensor = stacked
+        return np.ascontiguousarray(tensor, dtype=np.float32)
 
     def _preprocess(self, frames: Sequence[np.ndarray], frame_idx: int) -> np.ndarray:
-        half = self.temporal_frames // 2
-        imgs: list[np.ndarray] = []
         n = len(frames)
-        for offset in range(-half, -half + self.temporal_frames):
-            idx = int(np.clip(frame_idx + offset, 0, n - 1))
-            f = frames[idx]
-            if f.ndim == 2:
-                rgb = cv2.cvtColor(f, cv2.COLOR_GRAY2RGB)
+        t = self.temporal_frames
+        win_start = (int(frame_idx) // t) * t
+        win = [frames[min(win_start + k, n - 1)] for k in range(t)]
+        return np.ascontiguousarray(self._preprocess_window(win)[None, ...], dtype=np.float32)
+
+    def _extract_window_heatmaps(
+        self, output: np.ndarray, batch_idx: int, n_valid: int
+    ) -> list[np.ndarray]:
+        arr = np.asarray(output, dtype=np.float32)
+        t = self.temporal_frames
+        if arr.ndim == 4:
+            if arr.shape[1] == t or arr.shape[-1] != t:
+                sample = arr[batch_idx]  # (T, H, W)
             else:
-                rgb = cv2.cvtColor(f, cv2.COLOR_BGR2RGB)
-            resized = cv2.resize(
-                rgb, (self.input_width, self.input_height), interpolation=cv2.INTER_LINEAR
-            )
-            imgs.append(resized.astype(np.float32) / 255.0)
-        stacked = np.concatenate(imgs, axis=2)  # (H, W, 3*T)
-        # Adapt to NCHW (default for PyTorch/TrackNet exports) vs NHWC
-        if len(self._input_shape) == 4 and self._input_shape[1] in (3 * self.temporal_frames, 3):
-            tensor = np.transpose(stacked, (2, 0, 1))[None, ...]
+                sample = np.transpose(arr[batch_idx], (2, 0, 1))  # (H, W, T) -> (T, H, W)
+        elif arr.ndim == 3:
+            sample = arr  # (T, H, W)
+        elif arr.ndim == 2:
+            sample = arr[None, ...]
         else:
-            tensor = stacked[None, ...]
-        return np.ascontiguousarray(tensor, dtype=np.float32)
+            raise ValueError(f"Unexpected TrackNet output shape: {arr.shape}")
+        return [sample[k] for k in range(min(n_valid, sample.shape[0]))]
 
     def _decode_heatmap(
         self, output: np.ndarray, orig_w: int, orig_h: int
@@ -251,41 +345,90 @@ class TrackNetONNXBackend:
             if hm.shape[0] == 1:
                 hm = hm[0]
             else:
-                hm = hm[-1]  # last channel/frame heatmap
-        if hm.max() > 1.0 or hm.min() < 0.0:
+                hm = hm[-1]
+        if hm.size == 0:
+            return []
+        if float(hm.max()) > 1.0 or float(hm.min()) < 0.0:
             hm = 1.0 / (1.0 + np.exp(-np.clip(hm, -20.0, 20.0)))
         mask = (hm >= self.heatmap_threshold).astype(np.uint8)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return []
-        sx = orig_w / float(hm.shape[1])
-        sy = orig_h / float(hm.shape[0])
-        cands: list[tuple[float, float, float]] = []
+        sx = float(orig_w) / float(hm.shape[1])
+        sy = float(orig_h) / float(hm.shape[0])
+        scored: list[tuple[float, float, float, float, float]] = []
         for c in contours:
             x, y, w, h = cv2.boundingRect(c)
+            contour_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(contour_mask, [c], -1, 255, thickness=-1, offset=(-x, -y))
             patch = hm[y : y + h, x : x + w]
-            peak = float(patch.max())
-            m = cv2.moments(patch)
+            masked_patch = np.where(contour_mask > 0, patch, 0.0).astype(np.float32)
+            peak = float(np.clip(masked_patch.max(), 0.0, 1.0))
+            area = float(cv2.contourArea(c))
+            pixel_count = float(np.count_nonzero(contour_mask))
+            eff_area = max(area, pixel_count, 1.0)
+            m = cv2.moments(masked_patch)
             if m["m00"] > 1e-6:
                 cx = (x + m["m10"] / m["m00"]) * sx
                 cy = (y + m["m01"] / m["m00"]) * sy
             else:
-                cx = (x + w / 2.0) * sx
-                cy = (y + h / 2.0) * sy
-            cands.append((cx, cy, peak))
-        cands.sort(key=lambda r: -r[2])
-        return cands[:5]
+                cx = (x + (w - 1) / 2.0) * sx
+                cy = (y + (h - 1) / 2.0) * sy
+            score = peak * eff_area
+            scored.append((score, peak, cx, cy, peak))
+        scored.sort(key=lambda r: (-r[0], -r[1]))
+        return [(cx, cy, conf) for _, _, cx, cy, conf in scored[:5]]
+
+    def detect_sequence(
+        self, frames: Sequence[np.ndarray], *, batch_size: int | None = None
+    ) -> list[list[tuple[float, float, float]]]:
+        """Run batched 3-frame window inference over ``frames`` and return aligned detections.
+
+        Trailing 1-2 frames are padded with the final frame and only valid
+        heatmap slots are sliced and decoded.
+        """
+        n = len(frames)
+        if n == 0:
+            return []
+        t = self.temporal_frames
+        bs = max(1, int(batch_size if batch_size is not None else self.batch_size))
+
+        windows: list[tuple[int, int, np.ndarray]] = []
+        for start in range(0, n, t):
+            valid_len = min(t, n - start)
+            win_frames = [frames[min(start + k, n - 1)] for k in range(t)]
+            windows.append((start, valid_len, self._preprocess_window(win_frames)))
+
+        results: list[list[tuple[float, float, float]]] = [[] for _ in range(n)]
+        for i in range(0, len(windows), bs):
+            chunk = windows[i : i + bs]
+            batch_tensor = np.ascontiguousarray(
+                np.stack([w[2] for w in chunk], axis=0), dtype=np.float32
+            )
+            raw_out = self.session.run(None, {self._input_name: batch_tensor})[0]
+            for b_idx, (start, valid_len, _) in enumerate(chunk):
+                heatmaps = self._extract_window_heatmaps(raw_out, b_idx, valid_len)
+                for offset, hm in enumerate(heatmaps):
+                    f_idx = start + offset
+                    orig_h, orig_w = frames[f_idx].shape[:2]
+                    results[f_idx] = self._decode_heatmap(hm, orig_w, orig_h)
+        return results
 
     def detect(
         self, frames: Sequence[np.ndarray], frame_idx: int
     ) -> list[tuple[float, float, float]]:
         if not frames or not (0 <= frame_idx < len(frames)):
             return []
-        cur = frames[frame_idx]
-        orig_h, orig_w = cur.shape[:2]
+        n = len(frames)
+        t = self.temporal_frames
+        win_start = (int(frame_idx) // t) * t
+        slot = int(frame_idx) - win_start
+        valid_len = min(t, n - win_start)
+        orig_h, orig_w = frames[frame_idx].shape[:2]
         inp = self._preprocess(frames, frame_idx)
-        out = self.session.run(None, {self._input_name: inp})
-        return self._decode_heatmap(out[0], orig_w, orig_h)
+        out = self.session.run(None, {self._input_name: inp})[0]
+        heatmaps = self._extract_window_heatmaps(out, 0, valid_len)
+        return self._decode_heatmap(heatmaps[slot], orig_w, orig_h)
 
 
 class MotionColorFallbackBackend:
@@ -389,13 +532,19 @@ def create_ball_backend(
     prefer_onnx: bool = True,
     fallback_on_missing: bool = True,
 ) -> BallDetectorBackend:
-    """Create the best available ball detector backend."""
-    if prefer_onnx and weights_path is not None:
-        if TrackNetONNXBackend.is_available(weights_path):
-            return TrackNetONNXBackend(weights_path)
+    """Create the best available ball detector backend.
+
+    Model path precedence: explicit ``weights_path`` >
+    ``$COURTSIDE_TRACKNET_ONNX`` > ``$COURTSIDE_TRACKNET_WEIGHTS`` >
+    auto-discovered ``weights/tracknetv4_type_b_tennis.onnx``.
+    """
+    resolved = resolve_ball_model_path(weights_path)
+    if prefer_onnx:
+        if resolved is not None and TrackNetONNXBackend.is_available(resolved):
+            return TrackNetONNXBackend(resolved)
         if not fallback_on_missing:
             # Trigger the informative ImportError / FileNotFoundError
-            return TrackNetONNXBackend(weights_path)
+            return TrackNetONNXBackend(resolved)
     return MotionColorFallbackBackend()
 
 
@@ -491,9 +640,12 @@ def track_ball_sequence(
     observations: list[BallObservation] = []
     missed = 0
 
+    detect_seq = getattr(backend, "detect_sequence", None)
+    batched_cands = detect_seq(frames) if callable(detect_seq) else None
+
     for idx in range(len(frames)):
         t_s = start_t_s + idx / eff_fps
-        raw_cands = backend.detect(frames, idx)
+        raw_cands = batched_cands[idx] if batched_cands is not None else backend.detect(frames, idx)
         cands = [
             (float(x), float(y), float(c))
             for x, y, c in raw_cands

@@ -134,3 +134,83 @@ def test_publish_uploads_valid_error_clips_and_rejects_traversal(monkeypatch, tm
     assert "clip_relpath" not in published["errors"][1]
     assert "clip_relpath" not in published["errors"][2]
     assert worker._summary_from_session(published)["error_clips"] == 1
+
+
+@pytest.mark.parametrize("job_type", ["chart_attach", "gpu_track"])
+def test_non_vlm_job_with_none_manifest_key_fails_fast_without_vlm(runtime, monkeypatch, job_type):
+    def forbidden(*a, **kw):
+        pytest.fail(f"{job_type} with manifest_key=None must fail before invoking storage or pipeline")
+
+    monkeypatch.setattr(worker.storage, "head", forbidden)
+    monkeypatch.setattr(worker.storage, "download", forbidden)
+    monkeypatch.setattr(JobOptions, "to_argv", forbidden)
+    monkeypatch.setattr(worker.subprocess, "Popen", forbidden)
+
+    job = make_row(
+        status="running",
+        worker_id="w",
+        attempts=1,
+        job_type=job_type,
+        options={"job_type": job_type, "manifest_key": None},
+    )
+    lease = worker.Lease(job)
+    with pytest.raises(ValueError, match=rf"{job_type}.*manifest_key"):
+        worker._run_pipeline(job, runtime, lease)
+
+
+@pytest.mark.parametrize("job_type", ["chart_attach", "gpu_track"])
+def test_process_records_failure_for_non_vlm_job_missing_manifest_key(runtime, monkeypatch, job_type):
+    def forbidden(*a, **kw):
+        pytest.fail(f"{job_type} without manifest_key must fail before invoking storage or pipeline")
+
+    monkeypatch.setattr(worker.storage, "head", forbidden)
+    monkeypatch.setattr(worker.storage, "download", forbidden)
+    monkeypatch.setattr(JobOptions, "to_argv", forbidden)
+    monkeypatch.setattr(worker.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(worker.jobs, "heartbeat", lambda *a, **k: True)
+    monkeypatch.setattr(worker.webhooks, "deliver", lambda *a: None)
+
+    results = []
+    monkeypatch.setattr(worker.jobs, "finish", lambda *a, **kw: results.append(kw) or dict(job, **kw))
+
+    job = make_row(
+        status="running",
+        worker_id="w",
+        attempts=1,
+        job_type=job_type,
+        options={"job_type": job_type, "manifest_key": None},
+    )
+    worker.process(job)
+
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+    assert results[0]["phase"] == "failed"
+    assert results[0]["error_code"] == "missing_manifest"
+    assert job_type in results[0]["error"]
+    assert "manifest_key" in results[0]["error"]
+
+
+def test_row_job_type_without_options_manifest_key_fails_fast(runtime, monkeypatch):
+    monkeypatch.setattr(worker.storage, "head", lambda *a: pytest.fail("must fail before storage.head"))
+    monkeypatch.setattr(JobOptions, "to_argv", lambda *a, **kw: pytest.fail("must not enter VLM pipeline"))
+
+    job = make_row(status="running", worker_id="w", attempts=1, job_type="chart_attach", options={})
+    lease = worker.Lease(job)
+    with pytest.raises(ValueError, match=r"chart_attach.*manifest_key"):
+        worker._run_pipeline(job, runtime, lease)
+
+
+def test_chart_attach_with_empty_manifest_key_fails_fast(runtime, monkeypatch):
+    monkeypatch.setattr(worker.storage, "head", lambda *a: pytest.fail("must fail before storage.head"))
+    monkeypatch.setattr(JobOptions, "to_argv", lambda *a, **kw: pytest.fail("must not enter VLM pipeline"))
+
+    job = make_row(
+        status="running",
+        worker_id="w",
+        attempts=1,
+        job_type="chart_attach",
+        options={"job_type": "chart_attach", "manifest_key": ""},
+    )
+    lease = worker.Lease(job)
+    with pytest.raises(ValueError, match="manifest_key"):
+        worker._run_pipeline(job, runtime, lease)
