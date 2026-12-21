@@ -215,7 +215,13 @@ class PoseEstimator:
         import os
 
         from ultralytics import YOLO  # deferred: optional heavy import
-        self.model = YOLO(model_name or os.environ.get("COURTSIDE_POSE_MODEL", "yolo11n-pose.pt"))
+        resolved = model_name
+        if not resolved:
+            from .tracking.player_id import resolve_pose_model_path
+
+            local_weights = resolve_pose_model_path(None)
+            resolved = str(local_weights) if local_weights is not None else os.environ.get("COURTSIDE_POSE_MODEL", "yolo11n-pose.pt")
+        self.model = YOLO(resolved)
 
     def detect(self, frame_path: Path) -> list[FramePose]:
         results = self.model.predict(str(frame_path), verbose=False)

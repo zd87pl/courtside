@@ -5,8 +5,9 @@ frame-by-frame ball tracking, court calibration, persistent player identity
 across end changes, serve/point segmentation, uncertainty-gated 7-tap
 measurement extraction, and full-resolution marked evidence clips.
 
-Never downloads weights automatically; falls back cleanly to OpenCV/NumPy
-when optional ONNX/TrackNet weights are not supplied.
+Falls back cleanly to OpenCV/NumPy when optional ONNX/TrackNet weights are not
+supplied, and resolves local or auto-downloaded yolo11n-pose.pt weights via
+COURTSIDE_POSE_MODEL / weights/yolo11n-pose.pt when ultralytics is installed.
 """
 
 from __future__ import annotations
@@ -34,9 +35,17 @@ from .court_geom import (
     detect_court_calibration,
     verify_calibration_drift,
 )
+from ..pose import FramePose
 from .measurements import build_7tap_measurement
 from .overlay import render_evidence_clip
-from .player_id import IdentityMatcher, PersonDetection, associate_person_detections
+from .player_id import (
+    IdentityMatcher,
+    PersonDetection,
+    PlayerTrackObservation,
+    associate_person_detections,
+    detect_court_players,
+    resolve_pose_model_path,
+)
 from .point_segmenter import PointEventInput, segment_points
 
 DeviceName = Literal["cuda", "mps", "cpu"]
@@ -141,6 +150,81 @@ def _extract_source_window(
         return None
 
 
+def select_contact_pose(
+    player_obs: Sequence[PlayerTrackObservation],
+    contact_idx: int,
+    *,
+    max_frame_delta: int = 3,
+) -> tuple[FramePose | None, dict[str, Any]]:
+    """Select the tracked player's pose at or nearest to contact_idx.
+
+    Preserves TEM honesty rules: never returns a pose for an uncertain or
+    non-tracked player, and returns an explicit reason when contact_pose
+    must remain None.
+    """
+    if not player_obs:
+        return None, {"available": False, "frame_idx": None, "reason": "no_player_detections"}
+
+    def _valid_kpts(kpts: np.ndarray | None) -> bool:
+        if kpts is None:
+            return False
+        arr = np.asarray(kpts)
+        return arr.ndim == 2 and arr.shape[0] >= 17 and arr.shape[1] >= 3
+
+    near_obs = [o for o in player_obs if abs(int(o.frame_idx) - int(contact_idx)) <= max_frame_delta]
+    tracked_near = [o for o in near_obs if o.role == "tracked" and not o.uncertain]
+    tracked_with_kpts = [o for o in tracked_near if _valid_kpts(o.kpts)]
+
+    if tracked_with_kpts:
+        best = min(
+            tracked_with_kpts,
+            key=lambda o: (abs(int(o.frame_idx) - int(contact_idx)), -float(o.confidence)),
+        )
+        delta = int(best.frame_idx) - int(contact_idx)
+        pose = FramePose(
+            kpts=np.asarray(best.kpts, dtype=np.float32)[:17, :3],
+            bbox=tuple(float(v) for v in best.bbox),  # type: ignore[arg-type]
+        )
+        return pose, {
+            "available": True,
+            "frame_idx": int(best.frame_idx),
+            "frame_delta": delta,
+            "track_id": int(best.track_id),
+            "player_id": best.player_id,
+            "confidence": round(float(best.confidence), 4),
+            "reason": "matched_tracked_player" if delta == 0 else "matched_tracked_player_nearest_frame",
+        }
+
+    if tracked_near:
+        return None, {
+            "available": False,
+            "frame_idx": None,
+            "reason": "tracked_player_missing_keypoints",
+        }
+
+    uncertain_obs = [o for o in near_obs if o.uncertain] or [o for o in player_obs if o.uncertain]
+    if uncertain_obs:
+        first_reason = uncertain_obs[0].reason or "ambiguous_identity"
+        return None, {
+            "available": False,
+            "frame_idx": None,
+            "reason": f"player_identity_uncertain:{first_reason}",
+        }
+
+    if any(o.role == "tracked" and not o.uncertain for o in player_obs):
+        return None, {
+            "available": False,
+            "frame_idx": None,
+            "reason": "tracked_player_not_detected_near_contact",
+        }
+
+    return None, {
+        "available": False,
+        "frame_idx": None,
+        "reason": "tracked_player_not_matched",
+    }
+
+
 def run_gpu_tracking(
     manifest: Any,
     source_video: str | Path,
@@ -149,6 +233,8 @@ def run_gpu_tracking(
     device: str = "auto",
     model_weights: str | Path | None = None,
     ball_model: str | Path | None = None,
+    pose_model: str | Path | None = None,
+    allow_pose_download: bool | None = None,
     manual_corners: Sequence[tuple[float, float]] | None = None,
     ball_backend: BallDetectorBackend | None = None,
     pre_shot_s: float = 2.0,
@@ -264,21 +350,28 @@ def run_gpu_tracking(
         ball_obs: list[BallObservation] = track_ball_sequence(frames, backend, fps=fps)
         events = detect_ball_events(ball_obs, court_cal=cal)
 
-        # 3) Player detection & persistent identity tracking (local weights only, no downloads)
+        # 3) Player pose detection & persistent identity tracking (multi-region outfit + handedness)
         matches: dict[int, Any] = {}
-        player_obs = []
+        player_obs: list[PlayerTrackObservation] = []
         matcher.reset_spatial_tracks()
-        if resolved_device != "cpu" or getattr(manifest, "enable_player_tracking", False):
-            person_dets = detect_court_players(frames, fps=fps, court_cal=cal)
-            if person_dets:
-                matches, player_obs = matcher.resolve_segment(
-                    frames, person_dets, ball_observations=ball_obs, court_cal=cal
-                )
+        person_dets = detect_court_players(
+            frames,
+            fps=fps,
+            court_cal=cal,
+            model_path=pose_model,
+            device=resolved_device,
+            allow_download=allow_pose_download,
+        )
+        if person_dets:
+            matches, player_obs = matcher.resolve_segment(
+                frames, person_dets, ball_observations=ball_obs, court_cal=cal
+            )
 
         # 4) Choose contact frame near mid-clip / nominal offset & build 7-tap measurements
         contact_idx = min(len(ball_obs) - 1, max(0, int(round(pre_shot_s * fps))))
         contact_ball = ball_obs[contact_idx] if ball_obs else None
         incoming = ball_obs[:contact_idx] if contact_idx > 0 else []
+        contact_pose, contact_pose_meta = select_contact_pose(player_obs, contact_idx)
 
         bounce_ev = next((e for e in events if e.frame_idx >= contact_idx), None)
         bounce_call = None
@@ -293,7 +386,7 @@ def run_gpu_tracking(
                 )
 
         measured_taps = build_7tap_measurement(
-            contact_pose=None,
+            contact_pose=contact_pose,
             contact_ball_obs=contact_ball,
             incoming_ball_obs=incoming,
             court_cal=cal,
@@ -344,6 +437,7 @@ def run_gpu_tracking(
                 }
                 for tid, m in matches.items()
             },
+            "contact_pose": contact_pose_meta,
             "measured_taps": measured_taps.model_dump(mode="json"),
             "evidence_clip_relpath": f"evidence_clips/{error_id}.mp4",
         }
@@ -368,6 +462,7 @@ __all__ = [
     "DeviceName",
     "IdentityMatcher",
     "PersonDetection",
+    "PlayerTrackObservation",
     "PointEventInput",
     "TrackNetONNXBackend",
     "associate_person_detections",
@@ -376,11 +471,14 @@ __all__ = [
     "create_ball_backend",
     "detect_ball_events",
     "detect_court_calibration",
+    "detect_court_players",
     "render_evidence_clip",
     "resolve_ball_model_path",
     "resolve_device",
+    "resolve_pose_model_path",
     "run_gpu_tracking",
     "segment_points",
+    "select_contact_pose",
     "track_ball_sequence",
     "tracking_available",
     "verify_calibration_drift",
