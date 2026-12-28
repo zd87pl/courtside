@@ -624,8 +624,11 @@ def test_run_gpu_tracking_wires_contact_pose_and_honesty(tmp_path: Path, monkeyp
 
     monkeypatch.setattr("courtside.tracking.detect_court_players", _fake_detect)
 
-    # Ball clearly on Player 1's right side (x=245 vs cx=180) at torso height (y=185) -> right-handed FH + valid strike_zone
-    ball_backend = CallableBallBackend(lambda frames, idx: [(245.0, 185.0, 0.92)])
+    # Moving ball passing cleanly through Player 1's right side (x=245 vs cx=180) at torso height (y=185) at frame 5
+    # -> right-handed FH + valid strike_zone, while not triggering static-distractor suppression.
+    ball_backend = CallableBallBackend(
+        lambda frames, idx: [(245.0 + (idx - 5) * 8.0, 185.0 + (idx - 5) * 1.0, 0.92)]
+    )
 
     # Case A: Distinct outfits (red/white vs blue/black) -> real contact_pose wired into build_7tap_measurement
     out_ok = tmp_path / "out_ok"

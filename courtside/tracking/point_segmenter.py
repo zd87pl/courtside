@@ -28,7 +28,14 @@ from ..tenniserror_schema import (
 )
 from .court_geom import CENTER_X_M, COURT_L, NET_Y_M
 
-PointState = Literal["POINT_IDLE", "FIRST_SERVE", "SECOND_SERVE", "RALLY", "POINT_OVER"]
+PointState = Literal[
+    "POINT_IDLE",
+    "FIRST_SERVE",
+    "SECOND_SERVE",
+    "UNKNOWN_SERVE",
+    "RALLY",
+    "POINT_OVER",
+]
 PlayPhase = Literal["live", "downtime", "uncertain"]
 
 
@@ -46,6 +53,8 @@ class PointEventInput:
     direction_confidence: float = 0.7
     reason: str | None = None
     evidence_frame_idx: int | None = None
+    outcome: str | None = None
+    is_let: bool = False
 
 
 @dataclass
@@ -69,6 +78,8 @@ class PointSegmentResult:
     double_faults: int = 0
     first_serve_faults: int = 0
     ambiguous_events: int = 0
+    lets_replayed: int = 0
+    debounced_serves: int = 0
 
 
 def classify_live_play_frames(
@@ -77,7 +88,7 @@ def classify_live_play_frames(
     *,
     motion_scores: Sequence[float] | None = None,
     min_active_motion: float = 0.15,
-    baseline_tolerance_m: float = 3.5,
+    baseline_tolerance_m: float = 5.5,
 ) -> list[PlayPhase]:
     """Classify each frame as ``live``, ``downtime``, or ``uncertain``.
 
@@ -108,7 +119,7 @@ def classify_live_play_frames(
 
         # Check whether players occupy active court zones (near & far halves)
         in_court = [
-            (-1.5 <= x <= 12.5) and (-baseline_tolerance_m <= y <= COURT_L + baseline_tolerance_m)
+            (-2.5 <= x <= 13.5) and (-baseline_tolerance_m <= y <= COURT_L + baseline_tolerance_m)
             for x, y in pts
         ]
         ys = [y for _x, y in pts]
@@ -118,14 +129,16 @@ def classify_live_play_frames(
         ball_live = ball_obs is not None and getattr(ball_obs, "state", None) == "observed"
         ms = motion_scores[i] if (motion_scores and i < len(motion_scores)) else None
         motion_low = ms is not None and ms < min_active_motion
+        motion_active = ms is not None and ms >= min_active_motion
 
-        if all(in_court) and opposing_halves and (ball_live or not motion_low):
-            out.append("live")
-        elif not all(in_court) or not opposing_halves:
+        if not all(in_court) or not opposing_halves:
             out.append("downtime")
         elif motion_low and not ball_live:
             out.append("downtime")
+        elif ball_live or motion_active:
+            out.append("live")
         else:
+            # Neither ball visibility nor motion confirms live play
             out.append("uncertain")
 
     return out
@@ -181,13 +194,21 @@ def is_overhead_serve_pose(
 class PointStateMachine:
     """Explicit state machine separating 1st-serve faults from double faults."""
 
-    def __init__(self, *, source: str = "gpu_cv") -> None:
+    def __init__(
+        self,
+        *,
+        source: str = "gpu_cv",
+        min_serve_debounce_s: float = 2.0,
+    ) -> None:
         self.source = source
+        self.min_serve_debounce_s = max(0.0, float(min_serve_debounce_s))
         self.state: PointState = "POINT_IDLE"
         self.point_index: int = 1
+        self.ambiguous_first_serve: bool = False
         self._first_serve_fault_id: str | None = None
         self._awaiting_return: bool = False
         self._serve_seq: int = 0
+        self._last_serve_t_s: float | None = None
         self.result = PointSegmentResult()
 
     def _next_serve_id(self, serve_number: int) -> str:
@@ -199,6 +220,7 @@ class PointStateMachine:
         self.point_index += 1
         self._first_serve_fault_id = None
         self._awaiting_return = False
+        self.ambiguous_first_serve = False
         self.state = "POINT_IDLE"
 
     def process(self, event: PointEventInput) -> None:
@@ -206,10 +228,11 @@ class PointStateMachine:
             if self.state == "RALLY":
                 # Downtime ends an open rally
                 self._advance_point()
-            elif self.state in ("FIRST_SERVE", "POINT_OVER"):
+            elif self.state in ("FIRST_SERVE", "UNKNOWN_SERVE", "POINT_OVER"):
                 self.state = "POINT_IDLE"
                 self._first_serve_fault_id = None
                 self._awaiting_return = False
+                self.ambiguous_first_serve = False
             return
 
         if event.kind == "point_end":
@@ -217,12 +240,39 @@ class PointStateMachine:
             return
 
         if event.kind == "serve":
+            if (
+                self._last_serve_t_s is not None
+                and self.min_serve_debounce_s > 0.0
+                and (event.t_s - self._last_serve_t_s) < self.min_serve_debounce_s
+            ):
+                self.result.debounced_serves += 1
+                return
+
+            is_let = event.is_let or (
+                event.outcome is not None and event.outcome.strip().lower() == "let"
+            )
+            if is_let:
+                self._last_serve_t_s = event.t_s
+                self.result.lets_replayed += 1
+                if self.state in ("POINT_IDLE", "POINT_OVER"):
+                    self.state = "FIRST_SERVE"
+                # Stay on current FIRST_SERVE / SECOND_SERVE / UNKNOWN_SERVE without
+                # incrementing faults or advancing the point.
+                return
+
+            self._last_serve_t_s = event.t_s
+            ambig_ctx = self.ambiguous_first_serve
+
             if self.state == "SECOND_SERVE":
                 serve_num: Literal[1, 2] = 2
+            elif self.state == "UNKNOWN_SERVE":
+                serve_num = 1
+                ambig_ctx = True
             else:
                 if self.state == "RALLY":
                     # Implicit previous point finished before new serve
                     self._advance_point()
+                    ambig_ctx = False
                 serve_num = 1
                 self.state = "FIRST_SERVE"
                 self._first_serve_fault_id = None
@@ -234,15 +284,12 @@ class PointStateMachine:
                 source=self.source,  # type: ignore[arg-type]
                 confidence=event.serve_confidence if event.serve_court is not None else 0.0,
                 min_confidence=0.5,
-                reason=event.reason or ("serve_side_missing" if event.serve_court is None else None),
-                evidence_frame_idx=event.evidence_frame_idx,
-            )
-            missed_mv: MeasuredValue[bool] = make_measured(
-                event.serve_missed,
-                source=self.source,  # type: ignore[arg-type]
-                confidence=event.serve_confidence if event.serve_missed is not None else 0.0,
-                min_confidence=0.5,
-                reason=event.reason or ("serve_landing_ambiguous" if event.serve_missed is None else None),
+                reason=event.reason
+                or (
+                    "ambiguous_first_serve_context"
+                    if ambig_ctx
+                    else ("serve_side_missing" if event.serve_court is None else None)
+                ),
                 evidence_frame_idx=event.evidence_frame_idx,
             )
             dir_mv: MeasuredValue[ServeDirection] | None = None
@@ -255,9 +302,83 @@ class PointStateMachine:
                     evidence_frame_idx=event.evidence_frame_idx,
                 )
 
-            if missed_mv.value is None:
+            if event.serve_missed is None:
                 # Honest abstention: NEVER fabricate fault or double fault!
+                missed_mv: MeasuredValue[bool] = make_measured(
+                    None,
+                    source=self.source,  # type: ignore[arg-type]
+                    confidence=0.0,
+                    min_confidence=0.5,
+                    reason=event.reason
+                    or ("ambiguous_first_serve_context" if ambig_ctx else "serve_landing_ambiguous"),
+                    evidence_frame_idx=event.evidence_frame_idx,
+                )
                 self.result.ambiguous_events += 1
+                if serve_num == 1:
+                    self.ambiguous_first_serve = True
+                    self.state = "UNKNOWN_SERVE"
+                row = TennisErrorServeRow(
+                    serve_id=serve_id,
+                    point_index=self.point_index,
+                    player_id=event.player_id,
+                    t_s=event.t_s,
+                    serve_number=serve_num,
+                    court=court_mv,
+                    missed=missed_mv,
+                    intended_direction=dir_mv,
+                    double_fault=False,
+                    first_serve_fault_ref=self._first_serve_fault_id if serve_num == 2 else None,
+                    source=self.source,  # type: ignore[arg-type]
+                )
+                self.result.serves.append(row)
+                self._awaiting_return = False
+                return
+
+            if ambig_ctx and event.serve_missed is True:
+                # Previous 1st serve was ambiguous: do NOT silently label this a clean
+                # 1st-serve fault or invent a double fault.
+                missed_mv = MeasuredValue(
+                    value=None,
+                    uncertain=True,
+                    confidence=0.0,
+                    source=self.source,  # type: ignore[arg-type]
+                    reason=event.reason or "ambiguous_first_serve_context",
+                    evidence_frame_idx=event.evidence_frame_idx,
+                )
+                self.result.ambiguous_events += 1
+                self.state = "UNKNOWN_SERVE"
+                self._awaiting_return = False
+                row = TennisErrorServeRow(
+                    serve_id=serve_id,
+                    point_index=self.point_index,
+                    player_id=event.player_id,
+                    t_s=event.t_s,
+                    serve_number=1,
+                    court=court_mv,
+                    missed=missed_mv,
+                    intended_direction=dir_mv,
+                    double_fault=False,
+                    first_serve_fault_ref=None,
+                    source=self.source,  # type: ignore[arg-type]
+                )
+                self.result.serves.append(row)
+                return
+
+            missed_mv = make_measured(
+                event.serve_missed,
+                source=self.source,  # type: ignore[arg-type]
+                confidence=event.serve_confidence,
+                min_confidence=0.5,
+                reason=event.reason or ("ambiguous_first_serve_context" if ambig_ctx else None),
+                evidence_frame_idx=event.evidence_frame_idx,
+            )
+
+            if missed_mv.value is None:
+                # Low-confidence serve_missed collapsed to None by make_measured
+                self.result.ambiguous_events += 1
+                if serve_num == 1:
+                    self.ambiguous_first_serve = True
+                    self.state = "UNKNOWN_SERVE"
                 row = TennisErrorServeRow(
                     serve_id=serve_id,
                     point_index=self.point_index,
@@ -319,6 +440,8 @@ class PointStateMachine:
                 return
 
             # Serve is IN -> transition to RALLY, next stroke is return of serve
+            if ambig_ctx:
+                self.result.ambiguous_events += 1
             row = TennisErrorServeRow(
                 serve_id=serve_id,
                 point_index=self.point_index,
@@ -346,7 +469,11 @@ class PointStateMachine:
                     source=self.source,  # type: ignore[arg-type]
                     confidence=0.88 if is_ros else 0.85,
                     min_confidence=0.5,
-                    reason="first_stroke_after_in_serve" if is_ros else "rally_stroke",
+                    reason=(
+                        "ambiguous_first_serve_context"
+                        if self.ambiguous_first_serve
+                        else ("first_stroke_after_in_serve" if is_ros else "rally_stroke")
+                    ),
                     evidence_frame_idx=event.evidence_frame_idx,
                 )
             else:
@@ -357,7 +484,11 @@ class PointStateMachine:
                     uncertain=True,
                     confidence=0.0,
                     source=self.source,  # type: ignore[arg-type]
-                    reason="point_start_unknown",
+                    reason=(
+                        "ambiguous_first_serve_context"
+                        if self.ambiguous_first_serve
+                        else "point_start_unknown"
+                    ),
                     evidence_frame_idx=event.evidence_frame_idx,
                 )
             self.result.stroke_tags.append(
@@ -371,13 +502,113 @@ class PointStateMachine:
             )
 
 
+def _event_field(ev: Any, key: str, default: Any = None) -> Any:
+    if isinstance(ev, dict):
+        return ev.get(key, default)
+    return getattr(ev, key, default)
+
+
+def check_post_event_rally_continuation(
+    events: Sequence[Any],
+    event_idx: int,
+    *,
+    max_window_s: float = 2.0,
+) -> dict[str, Any]:
+    """Detect whether rally play continues within ``max_window_s`` after ``events[event_idx]``."""
+    if event_idx < 0 or event_idx >= len(events):
+        return {
+            "continued": False,
+            "continuation_event_idx": None,
+            "dt_s": None,
+            "reason": "invalid_event_index",
+        }
+
+    ref = events[event_idx]
+    t0_raw = _event_field(ref, "t_s")
+    if t0_raw is None:
+        return {
+            "continued": False,
+            "continuation_event_idx": None,
+            "dt_s": None,
+            "reason": "missing_timestamp",
+        }
+    t0 = float(t0_raw)
+    ref_player = _event_field(ref, "player_id")
+    ref_half = _event_field(ref, "half") or _event_field(ref, "court_side")
+
+    candidates: list[tuple[float, int, Any]] = []
+    for idx, ev in enumerate(events):
+        if idx == event_idx:
+            continue
+        t_raw = _event_field(ev, "t_s")
+        if t_raw is None:
+            continue
+        dt = float(t_raw) - t0
+        if 0.0 < dt <= float(max_window_s):
+            candidates.append((dt, idx, ev))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for dt, idx, ev in candidates:
+        kind = str(_event_field(ev, "kind", "") or "").strip().lower()
+        if kind in ("point_end", "downtime"):
+            return {
+                "continued": False,
+                "continuation_event_idx": None,
+                "dt_s": round(dt, 4),
+                "reason": f"terminated_by_{kind}",
+            }
+        if kind == "serve":
+            return {
+                "continued": False,
+                "continuation_event_idx": None,
+                "dt_s": round(dt, 4),
+                "reason": "new_serve_started",
+            }
+        if kind in ("stroke", "hit", "rally_stroke", "shot"):
+            ev_player = _event_field(ev, "player_id")
+            ev_half = _event_field(ev, "half") or _event_field(ev, "court_side")
+            outcome_raw = _event_field(ev, "outcome")
+            outcome = str(outcome_raw).strip().lower() if outcome_raw is not None else ""
+            is_error = _event_field(ev, "is_error") is True
+
+            if ev_half and ref_half and str(ev_half).lower() != str(ref_half).lower():
+                return {
+                    "continued": True,
+                    "continuation_event_idx": idx,
+                    "dt_s": round(dt, 4),
+                    "reason": "opposing_half_stroke",
+                }
+            if ev_player and ref_player and ev_player != ref_player:
+                return {
+                    "continued": True,
+                    "continuation_event_idx": idx,
+                    "dt_s": round(dt, 4),
+                    "reason": "opposing_player_stroke",
+                }
+            if not is_error and outcome not in ("fault", "double_fault", "net", "out", "out_long", "out_wide", "error"):
+                return {
+                    "continued": True,
+                    "continuation_event_idx": idx,
+                    "dt_s": round(dt, 4),
+                    "reason": "subsequent_in_play_stroke",
+                }
+
+    return {
+        "continued": False,
+        "continuation_event_idx": None,
+        "dt_s": None,
+        "reason": "no_continuation_within_window",
+    }
+
+
 def segment_points(
     events: Sequence[PointEventInput],
     *,
     source: str = "gpu_cv",
+    min_serve_debounce_s: float = 2.0,
 ) -> PointSegmentResult:
     """Run the point & serve state machine over chronologically ordered events."""
-    fsm = PointStateMachine(source=source)
+    fsm = PointStateMachine(source=source, min_serve_debounce_s=min_serve_debounce_s)
     for ev in sorted(events, key=lambda e: e.t_s):
         fsm.process(ev)
     return fsm.result

@@ -11,7 +11,9 @@ import pytest
 
 from courtside.eval_harness import (
     SEVEN_TAPS,
+    _load_decision_records,
     evaluate_acceptance,
+    evaluate_error_detection,
     generate_qa_checklist_html,
     main as eval_main,
 )
@@ -469,3 +471,444 @@ def test_cli_main_entrypoint(tmp_path: Path) -> None:
     assert rc == 0
     assert (out_dir / "eval_report.json").exists()
     assert (out_dir / "eval_qa.html").exists()
+
+
+def _make_small_gt_manifest(n: int = 4) -> ChartedMatchManifest:
+    player = TrackedPlayerProfile(
+        player_id="p1",
+        display_name="White LH",
+        shirt_color="white",
+        handedness="left",
+        opponent_shirt_color="black",
+        opponent_handedness="right",
+    )
+    results = ("wide", "long", "net", "wide")
+    errors = []
+    for i in range(n):
+        t_contact = 10.0 + i * 10.0
+        taps = TennisError7Tap(
+            ball_received=make_measured("normal", source="manual_chart"),
+            court_zone=make_measured(1, source="manual_chart"),
+            runway=make_measured("A", source="manual_chart"),
+            wing=make_measured("FH", source="manual_chart"),
+            strike_zone=make_measured(3, source="manual_chart"),
+            return_of_serve=make_measured(False, source="manual_chart"),
+            result=make_measured(results[i % len(results)], source="manual_chart"),
+        )
+        errors.append(
+            ChartedErrorInput(
+                error_id=f"err_{i + 1:03d}",
+                point_index=i + 1,
+                rally_index=i + 1,
+                player_id="p1",
+                t_contact_s=t_contact,
+                t_result_s=t_contact + 1.0,
+                taps=taps,
+            )
+        )
+    return ChartedMatchManifest(
+        match_id="det_test_match",
+        video_filename="det.mp4",
+        tracked_player=player,
+        expected_error_count=n,
+        errors=errors,
+        serves=[],
+        metadata={
+            "video_duration_s": 120.0,
+            "non_error_events": [
+                {"candidate_id": "ne_rally_1", "t_event_s": 50.0},
+                {"candidate_id": "ne_rally_2", "t_event_s": 60.0},
+            ],
+        },
+    )
+
+
+def test_evaluate_error_detection_exact_arithmetic_inline_labels() -> None:
+    # 10 candidates:
+    # GT errors (6): 3 TP (1 wide->wide, 1 long->long, 1 net->wide type confusion),
+    #                1 FN (rejected_non_error on wide),
+    #                2 uncertain_on_error (1 net, 1 double_fault)
+    # GT non-errors (4): 1 FP (confirmed_error long),
+    #                    2 TN (rejected_non_error),
+    #                    1 uncertain_on_non_error
+    decisions = [
+        {"candidate_id": "c1", "decision": "confirmed_error", "result": "wide", "confidence": 0.92,
+         "reason_codes": ["bounce_out_wide_verified"], "gt_label": "error", "gt_error_type": "wide"},
+        {"candidate_id": "c2", "decision": "confirmed_error", "result": "long", "confidence": 0.88,
+         "reason_codes": ["bounce_out_long_verified", "multi_signal_consensus"],
+         "gt_label": "error", "gt_error_type": "long"},
+        {"candidate_id": "c3", "decision": "confirmed_error", "result": "wide", "confidence": 0.81,
+         "reason_codes": ["bounce_out_wide_verified"], "gt_label": "error", "gt_error_type": "net"},
+        {"candidate_id": "c4", "decision": "rejected_non_error", "result": None, "confidence": 0.85,
+         "reason_codes": ["rally_continued_after_shot"], "gt_label": "error", "gt_error_type": "wide"},
+        {"candidate_id": "c5", "decision": "uncertain", "result": None, "confidence": 0.45,
+         "reason_codes": ["ball_occluded_at_event"], "gt_label": "error", "gt_error_type": "net"},
+        {"candidate_id": "c6", "decision": "uncertain", "result": None, "confidence": 0.50,
+         "reason_codes": ["ball_occluded_at_event"], "gt_label": "error", "gt_error_type": "double_fault"},
+        {"candidate_id": "c7", "decision": "confirmed_error", "result": "long", "confidence": 0.79,
+         "reason_codes": ["bounce_out_long_verified"], "gt_label": "non_error", "gt_error_type": "non_error"},
+        {"candidate_id": "c8", "decision": "rejected_non_error", "result": None, "confidence": 0.95,
+         "reason_codes": ["rally_continued_after_shot"], "gt_label": "non_error"},
+        {"candidate_id": "c9", "decision": "rejected_non_error", "result": None, "confidence": 0.90,
+         "reason_codes": ["bounce_in_bounds_verified"], "gt_label": "non_error"},
+        {"candidate_id": "c10", "decision": "uncertain", "result": None, "confidence": 0.40,
+         "primary_reason": "too_close_to_line_for_monocular_cv", "gt_label": "non_error"},
+    ]
+
+    res = evaluate_error_detection(decisions)
+    assert res["status"] == "evaluated"
+    assert res["passed"] is None
+    assert res["tp"] == 3
+    assert res["fp"] == 1
+    assert res["fn"] == 1
+    assert res["tn"] == 2
+    assert res["uncertain_on_error"] == 2
+    assert res["uncertain_on_non_error"] == 1
+    assert res["uncertain_total"] == 3
+    assert res["unmatched_gt_errors"] == 0
+    assert res["total_candidates"] == 10
+    assert res["gt_errors"] == 6
+    assert res["gt_non_errors"] == 4
+    assert res["decided_count"] == 7
+
+    assert res["precision"] == pytest.approx(3 / 4)
+    assert res["recall"] == pytest.approx(3 / 4)
+    assert res["recall_over_all_gt"] == pytest.approx(3 / 6)
+    assert res["f1"] == pytest.approx(3 / 4)
+    assert res["fpr"] == pytest.approx(1 / 3)
+    assert res["uncertain_rate"] == pytest.approx(3 / 10)
+    assert res["uncertain_rate_on_errors"] == pytest.approx(2 / 6)
+    assert res["uncertain_rate_on_non_errors"] == pytest.approx(1 / 4)
+    assert res["coverage"] == pytest.approx(7 / 10)
+
+    rc = res["by_reason_code"]
+    assert rc["bounce_out_wide_verified"] == {
+        "count": 2, "tp": 2, "fp": 0, "fn": 0, "tn": 0, "uncertain": 0, "error_rate": 0.0
+    }
+    assert rc["bounce_out_long_verified"] == {
+        "count": 2, "tp": 1, "fp": 1, "fn": 0, "tn": 0, "uncertain": 0, "error_rate": 0.5
+    }
+    assert rc["rally_continued_after_shot"] == {
+        "count": 2, "tp": 0, "fp": 0, "fn": 1, "tn": 1, "uncertain": 0, "error_rate": 0.5
+    }
+    assert rc["ball_occluded_at_event"] == {
+        "count": 2, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "uncertain": 2, "error_rate": None
+    }
+    assert rc["too_close_to_line_for_monocular_cv"] == {
+        "count": 1, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "uncertain": 1, "error_rate": None
+    }
+    assert rc["bounce_in_bounds_verified"]["tn"] == 1
+    assert rc["multi_signal_consensus"]["tp"] == 1
+
+    cm = res["error_type_confusion"]
+    assert cm["wide"]["wide"] == 1
+    assert cm["wide"]["rejected_non_error"] == 1
+    assert cm["long"]["long"] == 1
+    assert cm["net"]["wide"] == 1
+    assert cm["net"]["uncertain"] == 1
+    assert cm["double_fault"]["uncertain"] == 1
+    assert cm["non_error"]["long"] == 1
+    assert cm["non_error"]["rejected_non_error"] == 2
+    assert cm["non_error"]["uncertain"] == 1
+
+
+def test_evaluate_error_detection_gt_labels_priority_and_timestamp() -> None:
+    # Explicit gt_labels dict and list take priority over inline gt_label
+    decisions = [
+        {"candidate_id": "d1", "t_event_s": 10.0, "decision": "confirmed_error", "result": "wide",
+         "gt_label": "non_error", "reason_codes": ["bounce_out_wide_verified"]},
+        {"candidate_id": "d2", "t_event_s": 20.2, "decision": "rejected_non_error",
+         "reason_codes": ["bounce_in_bounds_verified"]},
+    ]
+    gt_dict = {"d1": {"label": "error", "error_type": "wide"}}
+    res_dict = evaluate_error_detection(decisions, gt_labels=gt_dict)
+    assert res_dict["tp"] == 1
+    assert res_dict["fp"] == 0
+    assert res_dict["unlabeled_count"] == 1
+
+    gt_list = [
+        {"error_id": "d1", "gt_label": "error", "gt_error_type": "wide"},
+        {"t_event_s": 20.0, "gt_label": "non_error"},
+    ]
+    res_list = evaluate_error_detection(decisions, gt_labels=gt_list, match_tol_s=0.5)
+    assert res_list["tp"] == 1
+    assert res_list["tn"] == 1
+    assert res_list["unlabeled_count"] == 0
+    assert res_list["precision"] == 1.0
+    assert res_list["fpr"] == 0.0
+
+
+def test_evaluate_error_detection_gt_manifest_with_missed_error() -> None:
+    gt = _make_small_gt_manifest(4)
+    # err_001 (wide @ 10/11s): matched by error_id -> TP
+    # err_002 (long @ 20/21s): matched by t_event_s=21.3s within 0.5s -> TP
+    # err_003 (net  @ 30/31s): matched by t_contact_s=30.0s -> uncertain_on_error
+    # err_004 (wide @ 40/41s): COMPLETELY ABSENT -> unmatched_gt_errors=1, fn=1, missed=1!
+    # ne_rally_1 (@ 50.0s): matched -> TN
+    # extra_fp (@ 75.0s): unmatched under manifest -> non_error -> FP
+    decisions = [
+        {"error_id": "err_001", "decision": "confirmed_error", "result": "wide",
+         "reason_codes": ["bounce_out_wide_verified"]},
+        {"candidate_id": "cand_2", "t_event_s": 21.3, "decision": "confirmed_error", "result": "long",
+         "reason_codes": ["bounce_out_long_verified"]},
+        {"candidate_id": "cand_3", "t_contact_s": 30.0, "decision": "uncertain",
+         "reason_codes": ["ball_occluded_at_event"]},
+        {"candidate_id": "ne_rally_1", "t_event_s": 50.0, "decision": "rejected_non_error",
+         "reason_codes": ["rally_continued_after_shot"]},
+        {"candidate_id": "extra_fp", "t_event_s": 75.0, "decision": "confirmed_error", "result": "net",
+         "reason_codes": ["net_contact_verified"]},
+    ]
+    res = evaluate_error_detection(decisions, gt_manifest=gt, match_tol_s=0.5)
+    assert res["tp"] == 2
+    assert res["fp"] == 1
+    assert res["fn"] == 1
+    assert res["tn"] == 1
+    assert res["unmatched_gt_errors"] == 1
+    assert res["unmatched_gt_error_ids"] == ["err_004"]
+    assert res["uncertain_on_error"] == 1
+    assert res["gt_errors"] == 4
+    assert res["gt_non_errors"] == 2
+    assert res["total_candidates"] == 5
+    assert res["decided_count"] == 4
+    assert res["precision"] == pytest.approx(2 / 3)
+    assert res["recall"] == pytest.approx(2 / 3)
+    assert res["recall_over_all_gt"] == pytest.approx(2 / 4)
+    assert res["f1"] == pytest.approx(2 / 3)
+    assert res["fpr"] == pytest.approx(0.5)
+    assert res["uncertain_rate"] == pytest.approx(1 / 5)
+    assert res["uncertain_rate_on_errors"] == pytest.approx(1 / 4)
+    assert res["uncertain_rate_on_non_errors"] == pytest.approx(0.0)
+    assert res["coverage"] == pytest.approx(4 / 5)
+
+    cm = res["error_type_confusion"]
+    assert cm["wide"]["wide"] == 1
+    assert cm["wide"]["missed"] == 1
+    assert cm["long"]["long"] == 1
+    assert cm["net"]["uncertain"] == 1
+    assert cm["non_error"]["net"] == 1
+    assert cm["non_error"]["rejected_non_error"] == 1
+
+
+def test_evaluate_error_detection_zero_denominator_edge_cases() -> None:
+    # Empty
+    empty = evaluate_error_detection([])
+    assert empty["status"] == "skipped"
+    assert empty["passed"] is None
+    assert empty["reason"] == "no_decision_outputs"
+    assert empty["precision"] is None
+    assert empty["recall"] is None
+    assert empty["f1"] is None
+    assert empty["fpr"] is None
+
+    # All-uncertain
+    all_unc = evaluate_error_detection([
+        {"candidate_id": "u1", "decision": "uncertain", "gt_label": "error", "gt_error_type": "net"},
+        {"candidate_id": "u2", "decision": "uncertain", "gt_label": "non_error"},
+    ])
+    assert all_unc["status"] == "evaluated"
+    assert all_unc["precision"] is None
+    assert all_unc["recall"] is None
+    assert all_unc["recall_over_all_gt"] == 0.0
+    assert all_unc["f1"] is None
+    assert all_unc["fpr"] is None
+    assert all_unc["uncertain_rate"] == 1.0
+    assert all_unc["uncertain_rate_on_errors"] == 1.0
+    assert all_unc["uncertain_rate_on_non_errors"] == 1.0
+    assert all_unc["coverage"] == 0.0
+
+    # All-negative
+    all_neg = evaluate_error_detection([
+        {"candidate_id": "n1", "decision": "rejected_non_error", "gt_label": "non_error"},
+        {"candidate_id": "n2", "decision": "rejected_non_error", "gt_label": "non_error"},
+    ])
+    assert all_neg["precision"] is None
+    assert all_neg["recall"] is None
+    assert all_neg["recall_over_all_gt"] is None
+    assert all_neg["f1"] is None
+    assert all_neg["fpr"] == 0.0
+    assert all_neg["uncertain_rate_on_errors"] is None
+    assert all_neg["uncertain_rate_on_non_errors"] == 0.0
+    assert all_neg["coverage"] == 1.0
+
+    # Undefined precision fails when min_precision is set
+    gated = evaluate_error_detection(
+        [{"candidate_id": "n1", "decision": "rejected_non_error", "gt_label": "non_error"}],
+        min_precision=0.8,
+    )
+    assert gated["status"] == "fail"
+    assert gated["passed"] is False
+    assert gated["failures"]
+
+
+def test_autoload_decision_records_sources(tmp_path: Path) -> None:
+    # 1. error_decisions.json
+    d_dir = tmp_path / "case_file"
+    d_dir.mkdir()
+    (d_dir / "error_decisions.json").write_text(
+        json.dumps({"decisions": [{"candidate_id": "e1", "decision": "confirmed_error", "result": "wide"}]}),
+        encoding="utf-8",
+    )
+    recs, src = _load_decision_records(d_dir)
+    assert src == "error_decisions.json"
+    assert len(recs) == 1 and recs[0]["candidate_id"] == "e1"
+
+    # 2. tracking/*.json
+    t_dir = tmp_path / "case_track"
+    (t_dir / "tracking").mkdir(parents=True)
+    (t_dir / "tracking" / "err_001.json").write_text(
+        json.dumps({"observations": [], "error_decision": {"decision": "confirmed_error", "result": "long"}}),
+        encoding="utf-8",
+    )
+    recs_t, src_t = _load_decision_records(t_dir)
+    assert src_t == "tracking/*.json"
+    assert len(recs_t) == 1
+    assert recs_t[0]["error_id"] == "err_001"
+    assert recs_t[0]["result"] == "long"
+
+    # 3. session.json["error_decisions"]
+    s1_dir = tmp_path / "case_sess_dec"
+    s1_dir.mkdir()
+    (s1_dir / "session.json").write_text(
+        json.dumps({"error_decisions": [{"candidate_id": "s1", "decision": "rejected_non_error"}]}),
+        encoding="utf-8",
+    )
+    recs_s1, src_s1 = _load_decision_records(s1_dir)
+    assert src_s1 == "session.json:error_decisions"
+    assert len(recs_s1) == 1 and recs_s1[0]["candidate_id"] == "s1"
+
+    # 4. session.json["errors"] carrying "decision"
+    s2_dir = tmp_path / "case_sess_err"
+    s2_dir.mkdir()
+    (s2_dir / "session.json").write_text(
+        json.dumps({
+            "errors": [
+                {"error_id": "legacy_only", "outcome": "net"},
+                {"error_id": "with_dec", "decision": "confirmed_error", "result": "net"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    recs_s2, src_s2 = _load_decision_records(s2_dir)
+    assert src_s2 == "session.json:errors"
+    assert [r["error_id"] for r in recs_s2] == ["with_dec"]
+
+    # 5. explicit decisions_path overrides error_decisions.json
+    override = tmp_path / "custom.json"
+    override.write_text(
+        json.dumps([{"candidate_id": "ov1", "decision": "uncertain"}]),
+        encoding="utf-8",
+    )
+    recs_ov, src_ov = _load_decision_records(d_dir, decisions_path=override)
+    assert src_ov == str(override)
+    assert recs_ov[0]["candidate_id"] == "ov1"
+
+
+def test_cli_error_detection_thresholds_pass_and_fail(tmp_path: Path) -> None:
+    gt = _make_gt_40()
+    gt_path = tmp_path / "gt.json"
+    gt_path.write_text(gt.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    _write_qa(out_dir, _make_qa_rows(gt))
+
+    # Build decisions matching all 40 GT errors + 4 non-errors (1 FP, 3 TN -> P=40/41, R=1.0, FPR=0.25)
+    decisions = [
+        {
+            "error_id": err.error_id,
+            "decision": "confirmed_error",
+            "result": err.taps.result.value,
+            "reason_codes": ["bounce_out_wide_verified"],
+        }
+        for err in gt.errors
+    ] + [
+        {"candidate_id": "fp_1", "t_event_s": 500.0, "decision": "confirmed_error", "result": "long",
+         "reason_codes": ["bounce_out_long_verified"]},
+        {"candidate_id": "tn_1", "t_event_s": 510.0, "decision": "rejected_non_error"},
+        {"candidate_id": "tn_2", "t_event_s": 520.0, "decision": "rejected_non_error"},
+        {"candidate_id": "tn_3", "t_event_s": 530.0, "decision": "rejected_non_error"},
+    ]
+    (out_dir / "error_decisions.json").write_text(json.dumps(decisions), encoding="utf-8")
+
+    # Without thresholds -> evaluated, passed=None, gate_status stays pass
+    rc_eval = eval_main([str(gt_path), str(out_dir)])
+    assert rc_eval == 0
+    rep_eval = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+    assert rep_eval["gate_status"] == "pass"
+    assert rep_eval["criteria"]["error_detection"]["status"] == "evaluated"
+    assert rep_eval["criteria"]["error_detection"]["passed"] is None
+    assert rep_eval["criteria"]["error_detection"]["source"] == "error_decisions.json"
+
+    # Passing thresholds -> rc=0, status="pass"
+    rc_pass = eval_main([
+        str(gt_path), str(out_dir),
+        "--min-precision", "0.95",
+        "--min-recall", "0.95",
+        "--max-fpr", "0.30",
+    ])
+    assert rc_pass == 0
+    rep_pass = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+    assert rep_pass["gate_status"] == "pass"
+    assert rep_pass["criteria"]["error_detection"]["status"] == "pass"
+    assert rep_pass["criteria"]["error_detection"]["passed"] is True
+
+    # Failing max-fpr -> rc=1, gate_status="fail"
+    rc_fail = eval_main([
+        str(gt_path), str(out_dir),
+        "--min-precision", "0.95",
+        "--max-fpr", "0.10",
+    ])
+    assert rc_fail == 1
+    rep_fail = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+    assert rep_fail["gate_status"] == "fail"
+    assert rep_fail["criteria"]["error_detection"]["status"] == "fail"
+    assert rep_fail["criteria"]["error_detection"]["passed"] is False
+
+
+def test_html_error_detection_card_xss_and_40_rows(tmp_path: Path) -> None:
+    gt = _make_gt_40()
+    _write_qa(tmp_path, _make_qa_rows(gt))
+    decisions = [
+        {
+            "error_id": err.error_id,
+            "decision": "confirmed_error",
+            "result": err.taps.result.value,
+            "reason_codes": ["bounce_out_wide_verified"],
+        }
+        for err in gt.errors
+    ]
+    report = evaluate_acceptance(gt, tmp_path, decisions=decisions, min_precision=0.9)
+    # Inject XSS payload into error_detection section to verify escaping
+    report["criteria"]["error_detection"]["failures"] = ['<script>alert("det")</script>']
+    report["criteria"]["error_detection"]["error_type_confusion"]['<img src=x onerror=1>'] = {
+        '<b>bad</b>': 1
+    }
+
+    out_html = tmp_path / "eval_qa.html"
+    generate_qa_checklist_html(report, gt, out_html)
+    content = out_html.read_text(encoding="utf-8")
+
+    # Still exactly 40 .qa-row elements
+    assert content.count('class="qa-row"') == 40
+    # Error detection summary card & confusion matrix rendered
+    assert "Error Detection" in content
+    assert "Error Detection Confusion Matrix" in content
+    assert "cm-table" in content
+    # XSS payloads escaped
+    assert '<script>alert("det")</script>' not in content
+    assert "&lt;script&gt;alert(&quot;det&quot;)&lt;/script&gt;" in content
+    assert "<img src=x onerror=1>" not in content
+    assert "&lt;img src=x onerror=1&gt;" in content
+    assert "<b>bad</b>" not in content
+    assert "&lt;b&gt;bad&lt;/b&gt;" in content
+
+
+def test_html_no_error_detection_card_when_skipped(tmp_path: Path) -> None:
+    gt = _make_gt_40()
+    _write_qa(tmp_path, _make_qa_rows(gt))
+    report = evaluate_acceptance(gt, tmp_path)
+    assert report["criteria"]["error_detection"]["status"] == "skipped"
+
+    out_html = tmp_path / "eval_qa.html"
+    generate_qa_checklist_html(report, gt, out_html)
+    content = out_html.read_text(encoding="utf-8")
+    assert content.count('class="qa-row"') == 40
+    assert "Error Detection Confusion Matrix" not in content

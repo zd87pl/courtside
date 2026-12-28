@@ -53,6 +53,38 @@ _RELIABILITY_BINS: tuple[tuple[str, float, float], ...] = (
 
 _VALID_FLAG_REASONS = set(CLIP_FLAG_REASONS)
 
+_VALID_DECISIONS: tuple[str, ...] = ("confirmed_error", "rejected_non_error", "uncertain")
+_ERROR_TYPES: tuple[str, ...] = ("wide", "long", "net", "double_fault")
+_CONFUSION_GT_TYPES: tuple[str, ...] = ("wide", "long", "net", "double_fault", "non_error")
+_CONFUSION_PRED_LABELS: tuple[str, ...] = (
+    "wide",
+    "long",
+    "net",
+    "double_fault",
+    "rejected_non_error",
+    "uncertain",
+    "missed",
+)
+_RESULT_ALIASES: dict[str, str] = {
+    "wide": "wide",
+    "out_wide": "wide",
+    "long": "long",
+    "out_long": "long",
+    "net": "net",
+    "double_fault": "double_fault",
+    "df": "double_fault",
+}
+_GT_LABEL_ALIASES: dict[str, str] = {
+    "error": "error",
+    "confirmed_error": "error",
+    "positive": "error",
+    "non_error": "non_error",
+    "rejected_non_error": "non_error",
+    "in_play": "non_error",
+    "negative": "non_error",
+    "uncertain": "uncertain",
+}
+
 
 # ---------------------------------------------------------------------------
 # Loading helpers (accept flexible Job 1 / Job 2 JSON envelopes)
@@ -194,6 +226,681 @@ def _load_tracking_files(out_dir: Path) -> dict[str, dict[str, Any]]:
         else:
             out[p.stem] = {"_load_error": f"unexpected JSON root type: {type(data).__name__}"}
     return out
+
+
+# ---------------------------------------------------------------------------
+# Error-detection evaluation (Stage 1 / Stage 2 ErrorDecision metrics)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_decision(val: Any) -> str:
+    if val is None:
+        return "uncertain"
+    s = str(val).strip().lower()
+    return s if s in _VALID_DECISIONS else "uncertain"
+
+
+def _normalize_error_type(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    return _RESULT_ALIASES.get(s)
+
+
+def _normalize_gt_label(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "error" if val else "non_error"
+    s = str(val).strip().lower()
+    return _GT_LABEL_ALIASES.get(s)
+
+
+def _extract_decision_id(rec: dict[str, Any]) -> str | None:
+    for key in ("candidate_id", "error_id", "id"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_decision_ids(rec: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for key in ("error_id", "candidate_id", "id"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            if s not in ids:
+                ids.append(s)
+    return ids
+
+
+def _extract_times(rec: dict[str, Any], keys: tuple[str, ...] = ("t_event_s", "t_contact_s", "t_result_s", "t_s")) -> list[float]:
+    times: list[float] = []
+    for key in keys:
+        t = _as_float(rec.get(key))
+        if t is not None and t not in times:
+            times.append(t)
+    return times
+
+
+def _extract_reason_codes(rec: dict[str, Any]) -> list[str]:
+    codes: list[str] = []
+    raw = rec.get("reason_codes")
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if item is not None:
+                s = str(item).strip()
+                if s and s not in codes:
+                    codes.append(s)
+    elif isinstance(raw, str) and raw.strip():
+        codes.append(raw.strip())
+    if not codes:
+        primary = rec.get("primary_reason")
+        if isinstance(primary, str) and primary.strip():
+            codes.append(primary.strip())
+    return codes
+
+
+def _normalize_decision_records(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    items: list[Any]
+    if isinstance(raw, dict):
+        for key in ("decisions", "error_decisions", "entries", "rows"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                items = val
+                break
+        else:
+            if raw and all(isinstance(v, dict) for v in raw.values()):
+                items = []
+                for key_id, rec in raw.items():
+                    copy = dict(rec)
+                    copy.setdefault("candidate_id", str(key_id))
+                    items.append(copy)
+            elif "decision" in raw:
+                items = [raw]
+            else:
+                items = []
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if hasattr(item, "to_dict") and callable(item.to_dict):
+            d = item.to_dict()
+            if isinstance(d, dict):
+                out.append(dict(d))
+        elif isinstance(item, dict):
+            out.append(dict(item))
+    return out
+
+
+def _load_decision_records(
+    output_dir: str | Path,
+    decisions_path: str | Path | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Load ``ErrorDecision`` records from explicit path, ``error_decisions.json``,
+    ``tracking/*.json``, or ``session.json``.
+    """
+    out_dir = Path(output_dir)
+    if decisions_path is not None:
+        p = Path(decisions_path)
+        data = _load_json(p)
+        return _normalize_decision_records(data), str(p)
+
+    decisions_file = out_dir / "error_decisions.json"
+    if decisions_file.exists():
+        data = _load_json(decisions_file)
+        return _normalize_decision_records(data), decisions_file.name
+
+    tracking_data = _load_tracking_files(out_dir)
+    if tracking_data:
+        records: list[dict[str, Any]] = []
+        for error_id, payload in sorted(tracking_data.items()):
+            if "_load_error" in payload:
+                continue
+            dec = payload.get("error_decision")
+            if not isinstance(dec, dict):
+                cand = payload.get("decision")
+                if isinstance(cand, dict) and "decision" in cand:
+                    dec = cand
+            if isinstance(dec, dict):
+                rec = dict(dec)
+                rec.setdefault("error_id", error_id)
+                rec.setdefault("candidate_id", error_id)
+                records.append(rec)
+        if records:
+            return records, "tracking/*.json"
+
+    session_path = out_dir / "session.json"
+    if session_path.exists():
+        data = _load_json(session_path)
+        if isinstance(data, dict):
+            if "error_decisions" in data:
+                recs = _normalize_decision_records(data.get("error_decisions"))
+                if recs:
+                    return recs, "session.json:error_decisions"
+            errors = data.get("errors")
+            if isinstance(errors, list):
+                recs = [
+                    dict(e)
+                    for e in errors
+                    if isinstance(e, dict) and e.get("decision") is not None
+                ]
+                if recs:
+                    return recs, "session.json:errors"
+
+    return [], None
+
+
+def _safe_div(num: float, den: float) -> float | None:
+    return (num / den) if den > 0 else None
+
+
+def _parse_gt_labels(gt_labels: dict[str, Any] | Sequence[Any] | None) -> list[dict[str, Any]]:
+    """Normalize explicit ``gt_labels`` dict or list into matchable GT entries."""
+    pool: list[dict[str, Any]] = []
+    if gt_labels is None:
+        return pool
+    if isinstance(gt_labels, dict):
+        for key, val in gt_labels.items():
+            ids = [str(key).strip()] if str(key).strip() else []
+            if isinstance(val, dict):
+                lbl = _normalize_gt_label(val.get("gt_label", val.get("label")))
+                err_type = _normalize_error_type(
+                    val.get("gt_error_type", val.get("error_type", val.get("result")))
+                )
+                for extra_id in _extract_decision_ids(val):
+                    if extra_id not in ids:
+                        ids.append(extra_id)
+                times = _extract_times(val)
+            else:
+                lbl = _normalize_gt_label(val)
+                err_type = None
+                times = []
+            if lbl is None:
+                continue
+            if lbl == "non_error" and err_type is None:
+                err_type = "non_error"
+            pool.append({"ids": ids, "times": times, "gt_label": lbl, "gt_error_type": err_type})
+    elif isinstance(gt_labels, Sequence) and not isinstance(gt_labels, (str, bytes)):
+        for item in gt_labels:
+            if not isinstance(item, dict):
+                continue
+            lbl = _normalize_gt_label(item.get("gt_label", item.get("label")))
+            if lbl is None:
+                continue
+            err_type = _normalize_error_type(
+                item.get("gt_error_type", item.get("error_type", item.get("result")))
+            )
+            if lbl == "non_error" and err_type is None:
+                err_type = "non_error"
+            pool.append(
+                {
+                    "ids": _extract_decision_ids(item),
+                    "times": _extract_times(item),
+                    "gt_label": lbl,
+                    "gt_error_type": err_type,
+                }
+            )
+    return pool
+
+
+def _min_time_dist(times_a: Sequence[float], times_b: Sequence[float]) -> float | None:
+    best: float | None = None
+    for ta in times_a:
+        for tb in times_b:
+            dt = abs(ta - tb)
+            if best is None or dt < best:
+                best = dt
+    return best
+
+
+def _match_entries_1to1(
+    candidate_indices: Sequence[int],
+    entries: Sequence[dict[str, Any]],
+    pool: Sequence[dict[str, Any]],
+    *,
+    match_tol_s: float,
+    already_used_pool: set[int] | None = None,
+) -> dict[int, int]:
+    """Greedy 1:1 matching: exact ID matches first, then closest timestamp <= ``match_tol_s``."""
+    matched: dict[int, int] = {}
+    used_entries: set[int] = set()
+    used_pool: set[int] = set(already_used_pool or ())
+
+    # Pass 1: exact ID match
+    for ei in candidate_indices:
+        e_ids = entries[ei]["ids"]
+        if not e_ids:
+            continue
+        for pi, item in enumerate(pool):
+            if pi in used_pool:
+                continue
+            p_ids = item["ids"]
+            if p_ids and any(eid in p_ids for eid in e_ids):
+                matched[ei] = pi
+                used_entries.add(ei)
+                used_pool.add(pi)
+                break
+
+    # Pass 2: closest timestamp within match_tol_s
+    pairs: list[tuple[float, int, int]] = []
+    for ei in candidate_indices:
+        if ei in used_entries:
+            continue
+        e_times = entries[ei]["times"]
+        if not e_times:
+            continue
+        for pi, item in enumerate(pool):
+            if pi in used_pool:
+                continue
+            p_times = item["times"]
+            if not p_times:
+                continue
+            dt = _min_time_dist(e_times, p_times)
+            if dt is not None and dt <= match_tol_s:
+                pairs.append((dt, ei, pi))
+
+    pairs.sort(key=lambda x: (x[0], x[1], x[2]))
+    for _, ei, pi in pairs:
+        if ei in used_entries or pi in used_pool:
+            continue
+        matched[ei] = pi
+        used_entries.add(ei)
+        used_pool.add(pi)
+
+    return matched
+
+
+def _empty_confusion_matrix() -> dict[str, dict[str, int]]:
+    return {
+        gt_t: {pred_t: 0 for pred_t in _CONFUSION_PRED_LABELS}
+        for gt_t in _CONFUSION_GT_TYPES
+    }
+
+
+def evaluate_error_detection(
+    decisions: Sequence[Any] | dict[str, Any] | None,
+    *,
+    gt_manifest: ChartedMatchManifest | str | Path | None = None,
+    gt_labels: dict[str, Any] | Sequence[Any] | None = None,
+    match_tol_s: float = 0.5,
+    min_precision: float | None = None,
+    min_recall: float | None = None,
+    max_fpr: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate Stage 1/2 error-detection decisions against ground truth.
+
+    Ground-truth priority per decision record:
+      1. Explicit ``gt_labels`` dict/list (exact ID, then timestamp within ``match_tol_s``).
+      2. Inline ``gt_label`` (and optional ``gt_error_type``) on the decision record.
+      3. ``gt_manifest`` (``gt.errors`` matched by ID or ``t_contact_s``/``t_result_s``
+         within ``match_tol_s``, plus optional ``gt.metadata["non_error_events"]``).
+
+    When ``gt_manifest`` is provided, unmatched ``gt.errors`` are counted as ``fn``
+    (and ``missed`` in ``error_type_confusion``). In ``by_reason_code``, ``error_rate``
+    is ``(fp + fn) / (tp + fp + fn + tn)`` (decided classification error rate).
+    """
+    decision_list = _normalize_decision_records(decisions)
+    if not decision_list:
+        return {
+            "status": "skipped",
+            "passed": None,
+            "reason": "no_decision_outputs",
+            "match_tol_s": match_tol_s,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+            "tn": 0,
+            "uncertain_on_error": 0,
+            "uncertain_on_non_error": 0,
+            "uncertain_total": 0,
+            "unmatched_gt_errors": 0,
+            "unmatched_gt_error_ids": [],
+            "unlabeled_count": 0,
+            "total_candidates": 0,
+            "gt_errors": 0,
+            "gt_non_errors": 0,
+            "decided_count": 0,
+            "precision": None,
+            "recall": None,
+            "recall_over_all_gt": None,
+            "f1": None,
+            "fpr": None,
+            "uncertain_rate": None,
+            "uncertain_rate_on_errors": None,
+            "uncertain_rate_on_non_errors": None,
+            "coverage": None,
+            "by_reason_code": {},
+            "error_type_confusion": {},
+            "thresholds": {},
+            "failures": [],
+        }
+
+    gt_obj: ChartedMatchManifest | None
+    if gt_manifest is None:
+        gt_obj = None
+    elif isinstance(gt_manifest, ChartedMatchManifest):
+        gt_obj = gt_manifest
+    else:
+        gt_obj = load_manifest_json(gt_manifest, strict=False)
+
+    entries: list[dict[str, Any]] = []
+    for rec in decision_list:
+        entries.append(
+            {
+                "rec": rec,
+                "ids": _extract_decision_ids(rec),
+                "id": _extract_decision_id(rec),
+                "times": _extract_times(rec),
+                "decision": _normalize_decision(rec.get("decision")),
+                "result": _normalize_error_type(rec.get("result")),
+                "reason_codes": _extract_reason_codes(rec),
+            }
+        )
+
+    n = len(entries)
+    resolved_gt: list[tuple[str | None, str | None]] = [(None, None)] * n
+
+    # Priority (a): explicit gt_labels
+    gt_label_pool = _parse_gt_labels(gt_labels)
+    if gt_label_pool:
+        matched_a = _match_entries_1to1(range(n), entries, gt_label_pool, match_tol_s=match_tol_s)
+        for ei, pi in matched_a.items():
+            item = gt_label_pool[pi]
+            resolved_gt[ei] = (item["gt_label"], item["gt_error_type"])
+
+    # Priority (b): inline gt_label on decision dict
+    for ei, entry in enumerate(entries):
+        if resolved_gt[ei][0] is not None:
+            continue
+        rec = entry["rec"]
+        inline_lbl = _normalize_gt_label(rec.get("gt_label"))
+        if inline_lbl is not None:
+            inline_type = _normalize_error_type(rec.get("gt_error_type"))
+            if inline_lbl == "non_error" and inline_type is None:
+                inline_type = "non_error"
+            resolved_gt[ei] = (inline_lbl, inline_type)
+
+    # Priority (c): gt_manifest
+    manifest_errors: list[dict[str, Any]] = []
+    manifest_matched_errors: set[int] = set()
+    if gt_obj is not None:
+        for err in gt_obj.errors:
+            times: list[float] = []
+            if err.t_contact_s is not None and math.isfinite(err.t_contact_s):
+                times.append(float(err.t_contact_s))
+            if err.t_result_s is not None and math.isfinite(err.t_result_s):
+                t_res = float(err.t_result_s)
+                if t_res not in times:
+                    times.append(t_res)
+            manifest_errors.append(
+                {
+                    "error_id": err.error_id,
+                    "ids": [err.error_id],
+                    "times": times,
+                    "gt_label": "error",
+                    "gt_error_type": _normalize_error_type(err.taps.result.value),
+                }
+            )
+
+        # Track which manifest errors are already represented by (a)/(b) entries
+        # (exact ID always; timestamp only when the entry's resolved GT is "error").
+        if manifest_errors:
+            pre_exact_indices = [ei for ei in range(n) if resolved_gt[ei][0] is not None]
+            for ei in pre_exact_indices:
+                e_ids = entries[ei]["ids"]
+                if not e_ids:
+                    continue
+                for pi, item in enumerate(manifest_errors):
+                    if pi in manifest_matched_errors:
+                        continue
+                    if any(eid in item["ids"] for eid in e_ids):
+                        manifest_matched_errors.add(pi)
+                        if resolved_gt[ei][1] is None and item["gt_error_type"] is not None:
+                            resolved_gt[ei] = (resolved_gt[ei][0], item["gt_error_type"])
+                        break
+            pre_error_indices = [
+                ei for ei in range(n) if resolved_gt[ei][0] == "error" and entries[ei]["times"]
+            ]
+            pre_pairs: list[tuple[float, int, int]] = []
+            for ei in pre_error_indices:
+                for pi, item in enumerate(manifest_errors):
+                    if pi in manifest_matched_errors or not item["times"]:
+                        continue
+                    dt = _min_time_dist(entries[ei]["times"], item["times"])
+                    if dt is not None and dt <= match_tol_s:
+                        pre_pairs.append((dt, ei, pi))
+            pre_pairs.sort(key=lambda x: (x[0], x[1], x[2]))
+            used_pre_e: set[int] = set()
+            for _, ei, pi in pre_pairs:
+                if ei in used_pre_e or pi in manifest_matched_errors:
+                    continue
+                manifest_matched_errors.add(pi)
+                used_pre_e.add(ei)
+                if resolved_gt[ei][1] is None and manifest_errors[pi]["gt_error_type"] is not None:
+                    resolved_gt[ei] = ("error", manifest_errors[pi]["gt_error_type"])
+
+            unresolved_indices = [ei for ei in range(n) if resolved_gt[ei][0] is None]
+            matched_c = _match_entries_1to1(
+                unresolved_indices,
+                entries,
+                manifest_errors,
+                match_tol_s=match_tol_s,
+                already_used_pool=manifest_matched_errors,
+            )
+            for ei, pi in matched_c.items():
+                manifest_matched_errors.add(pi)
+                item = manifest_errors[pi]
+                resolved_gt[ei] = ("error", item["gt_error_type"])
+
+        # Match remaining unresolved entries against metadata non_error_events (optional)
+        raw_non_errors = gt_obj.metadata.get("non_error_events") if isinstance(gt_obj.metadata, dict) else None
+        non_error_pool: list[dict[str, Any]] = []
+        if isinstance(raw_non_errors, Sequence) and not isinstance(raw_non_errors, (str, bytes)):
+            for ne in raw_non_errors:
+                if isinstance(ne, dict):
+                    non_error_pool.append(
+                        {"ids": _extract_decision_ids(ne), "times": _extract_times(ne)}
+                    )
+                else:
+                    t_ne = _as_float(ne)
+                    if t_ne is not None:
+                        non_error_pool.append({"ids": [], "times": [t_ne]})
+        if non_error_pool:
+            still_unresolved = [ei for ei in range(n) if resolved_gt[ei][0] is None]
+            matched_ne = _match_entries_1to1(
+                still_unresolved, entries, non_error_pool, match_tol_s=match_tol_s
+            )
+            for ei in matched_ne:
+                resolved_gt[ei] = ("non_error", "non_error")
+
+        # Remaining unmatched candidates under a complete manifest are non-errors.
+        for ei in range(n):
+            if resolved_gt[ei][0] is None:
+                resolved_gt[ei] = ("non_error", "non_error")
+
+    tp = fp = fn = tn = 0
+    uncertain_on_error = uncertain_on_non_error = 0
+    uncertain_total = 0
+    decided_count = 0
+    unlabeled_count = 0
+    confusion = _empty_confusion_matrix()
+    reason_stats: dict[str, dict[str, Any]] = {}
+
+    def _bump_reason(codes: list[str], outcome: str | None) -> None:
+        for code in codes:
+            st = reason_stats.setdefault(
+                code,
+                {"count": 0, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "uncertain": 0},
+            )
+            st["count"] += 1
+            if outcome is not None:
+                st[outcome] += 1
+
+    for ei, entry in enumerate(entries):
+        decision = entry["decision"]
+        pred_result = entry["result"]
+        codes = entry["reason_codes"]
+        gt_label, gt_err_type = resolved_gt[ei]
+
+        if decision in ("confirmed_error", "rejected_non_error"):
+            decided_count += 1
+        else:
+            uncertain_total += 1
+
+        outcome_key: str | None = None
+        if gt_label is None:
+            unlabeled_count += 1
+            if decision == "uncertain":
+                outcome_key = "uncertain"
+        elif gt_label == "uncertain":
+            if decision == "uncertain":
+                outcome_key = "uncertain"
+        elif gt_label == "error":
+            gt_key = gt_err_type if gt_err_type in _ERROR_TYPES else "unknown"
+            row = confusion.setdefault(
+                gt_key, {pred_t: 0 for pred_t in _CONFUSION_PRED_LABELS}
+            )
+            if decision == "confirmed_error":
+                tp += 1
+                outcome_key = "tp"
+                pred_col = pred_result if pred_result in _ERROR_TYPES else "unknown"
+                row[pred_col] = row.get(pred_col, 0) + 1
+            elif decision == "rejected_non_error":
+                fn += 1
+                outcome_key = "fn"
+                row["rejected_non_error"] += 1
+            else:
+                uncertain_on_error += 1
+                outcome_key = "uncertain"
+                row["uncertain"] += 1
+        elif gt_label == "non_error":
+            row = confusion["non_error"]
+            if decision == "confirmed_error":
+                fp += 1
+                outcome_key = "fp"
+                pred_col = pred_result if pred_result in _ERROR_TYPES else "unknown"
+                row[pred_col] = row.get(pred_col, 0) + 1
+            elif decision == "rejected_non_error":
+                tn += 1
+                outcome_key = "tn"
+                row["rejected_non_error"] += 1
+            else:
+                uncertain_on_non_error += 1
+                outcome_key = "uncertain"
+                row["uncertain"] += 1
+
+        _bump_reason(codes, outcome_key)
+
+    unmatched_gt_error_ids: list[str] = []
+    for pi, item in enumerate(manifest_errors):
+        if pi in manifest_matched_errors:
+            continue
+        unmatched_gt_error_ids.append(item["error_id"])
+        fn += 1
+        gt_key = item["gt_error_type"] if item["gt_error_type"] in _ERROR_TYPES else "unknown"
+        row = confusion.setdefault(gt_key, {pred_t: 0 for pred_t in _CONFUSION_PRED_LABELS})
+        row["missed"] += 1
+
+    unmatched_gt_errors = len(unmatched_gt_error_ids)
+    total_candidates = n
+    gt_errors = tp + fn + uncertain_on_error
+    gt_non_errors = fp + tn + uncertain_on_non_error
+
+    precision = _safe_div(tp, tp + fp)
+    recall = _safe_div(tp, tp + fn)
+    recall_over_all_gt = _safe_div(tp, tp + fn + uncertain_on_error)
+    f1 = (
+        (2.0 * precision * recall / (precision + recall))
+        if (precision is not None and recall is not None and (precision + recall) > 0)
+        else None
+    )
+    fpr = _safe_div(fp, fp + tn)
+    uncertain_rate = _safe_div(uncertain_total, total_candidates)
+    uncertain_rate_on_errors = _safe_div(uncertain_on_error, gt_errors)
+    uncertain_rate_on_non_errors = _safe_div(uncertain_on_non_error, gt_non_errors)
+    coverage = _safe_div(decided_count, total_candidates)
+
+    by_reason_code: dict[str, dict[str, Any]] = {}
+    for code in sorted(reason_stats):
+        st = reason_stats[code]
+        decided_code = st["tp"] + st["fp"] + st["fn"] + st["tn"]
+        by_reason_code[code] = {
+            "count": st["count"],
+            "tp": st["tp"],
+            "fp": st["fp"],
+            "fn": st["fn"],
+            "tn": st["tn"],
+            "uncertain": st["uncertain"],
+            "error_rate": _safe_div(st["fp"] + st["fn"], decided_code),
+        }
+
+    thresholds: dict[str, float] = {}
+    failures: list[str] = []
+    if min_precision is not None:
+        thresholds["min_precision"] = min_precision
+        if precision is None:
+            failures.append(f"precision undefined (required >= {min_precision:.4f})")
+        elif precision < min_precision:
+            failures.append(f"precision {precision:.4f} < min_precision {min_precision:.4f}")
+    if min_recall is not None:
+        thresholds["min_recall"] = min_recall
+        if recall is None:
+            failures.append(f"recall undefined (required >= {min_recall:.4f})")
+        elif recall < min_recall:
+            failures.append(f"recall {recall:.4f} < min_recall {min_recall:.4f}")
+    if max_fpr is not None:
+        thresholds["max_fpr"] = max_fpr
+        if fpr is None:
+            failures.append(f"fpr undefined (required <= {max_fpr:.4f})")
+        elif fpr > max_fpr:
+            failures.append(f"fpr {fpr:.4f} > max_fpr {max_fpr:.4f}")
+
+    if thresholds:
+        passed: bool | None = len(failures) == 0
+        status = "pass" if passed else "fail"
+    else:
+        passed = None
+        status = "evaluated"
+
+    return {
+        "status": status,
+        "passed": passed,
+        "match_tol_s": match_tol_s,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "uncertain_on_error": uncertain_on_error,
+        "uncertain_on_non_error": uncertain_on_non_error,
+        "uncertain_total": uncertain_total,
+        "unmatched_gt_errors": unmatched_gt_errors,
+        "unmatched_gt_error_ids": unmatched_gt_error_ids,
+        "unlabeled_count": unlabeled_count,
+        "total_candidates": total_candidates,
+        "gt_errors": gt_errors,
+        "gt_non_errors": gt_non_errors,
+        "decided_count": decided_count,
+        "precision": precision,
+        "recall": recall,
+        "recall_over_all_gt": recall_over_all_gt,
+        "f1": f1,
+        "fpr": fpr,
+        "uncertain_rate": uncertain_rate,
+        "uncertain_rate_on_errors": uncertain_rate_on_errors,
+        "uncertain_rate_on_non_errors": uncertain_rate_on_non_errors,
+        "coverage": coverage,
+        "by_reason_code": by_reason_code,
+        "error_type_confusion": confusion,
+        "thresholds": thresholds,
+        "failures": failures,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +1422,13 @@ def evaluate_acceptance(
     timing: ClipTimingConfig | None = None,
     confidence_threshold: float = 0.7,
     write_report: bool = True,
+    decisions: Sequence[Any] | dict[str, Any] | None = None,
+    decisions_path: str | Path | None = None,
+    gt_labels: dict[str, Any] | Sequence[Any] | None = None,
+    match_tol_s: float = 0.5,
+    min_precision: float | None = None,
+    min_recall: float | None = None,
+    max_fpr: float | None = None,
 ) -> dict[str, Any]:
     """Run all Section 6 automated acceptance checks and save ``eval_report.json``."""
     if isinstance(ground_truth_manifest, ChartedMatchManifest):
@@ -1054,6 +1768,26 @@ def evaluate_acceptance(
         gt, tracking_data, rows_by_id, confidence_threshold=confidence_threshold
     )
 
+    # 7. Optional error-detection evaluation (Stage 1/2 ErrorDecision records)
+    if decisions is not None:
+        decision_records = _normalize_decision_records(decisions)
+        decision_source: str | None = "arg"
+    else:
+        decision_records, decision_source = _load_decision_records(
+            out_dir, decisions_path=decisions_path
+        )
+    error_detection = evaluate_error_detection(
+        decision_records,
+        gt_manifest=gt,
+        gt_labels=gt_labels,
+        match_tol_s=match_tol_s,
+        min_precision=min_precision,
+        min_recall=min_recall,
+        max_fpr=max_fpr,
+    )
+    if decision_source is not None:
+        error_detection["source"] = decision_source
+
     # Overall gate status
     hard_checks = [
         not coverage_hard_fail,
@@ -1061,6 +1795,7 @@ def evaluate_acceptance(
         contact_and_result_visibility["passed"],
         thumbnail_match["passed"] is not False,
         occlusion_honesty["passed"] is not False,
+        error_detection.get("status") != "fail",
     ]
     if not all(hard_checks):
         gate_status = "fail"
@@ -1120,6 +1855,7 @@ def evaluate_acceptance(
             "thumbnail_match": thumbnail_match,
             "occlusion_honesty": occlusion_honesty,
             "uncertainty_calibration": uncertainty_calibration,
+            "error_detection": error_detection,
         },
         "rows": per_row,
     }
@@ -1185,6 +1921,8 @@ def generate_qa_checklist_html(
     thumb = criteria.get("thumbnail_match", {})
     occ = criteria.get("occlusion_honesty", {})
     cal = criteria.get("uncertainty_calibration", {})
+    det = criteria.get("error_detection", {})
+    det_active = str(det.get("status", "skipped")) in {"evaluated", "pass", "fail"}
 
     rows_by_id = {
         r["error_id"]: r for r in eval_report.get("rows", []) if isinstance(r, dict) and "error_id" in r
@@ -1269,6 +2007,54 @@ def generate_qa_checklist_html(
             f'<div class="card-detail">{_esc(detail)}</div></div>'
         )
 
+    def _fmt_rate(val: Any) -> str:
+        return f"{val:.3f}" if isinstance(val, (int, float)) else "—"
+
+    det_card_html = ""
+    det_section_html = ""
+    if det_active:
+        det_card_html = _summary_card(
+            "Error Detection",
+            det,
+            f"P={_fmt_rate(det.get('precision'))} · R={_fmt_rate(det.get('recall'))} · "
+            f"F1={_fmt_rate(det.get('f1'))} · FPR={_fmt_rate(det.get('fpr'))} · "
+            f"unc={_fmt_rate(det.get('uncertain_rate'))}",
+        )
+        cm = det.get("error_type_confusion") or {}
+        if isinstance(cm, dict) and cm:
+            col_order: list[str] = list(_CONFUSION_PRED_LABELS)
+            for row_dict in cm.values():
+                if isinstance(row_dict, dict):
+                    for col in row_dict:
+                        if col not in col_order:
+                            col_order.append(str(col))
+            row_order = [r for r in _CONFUSION_GT_TYPES if r in cm] + [
+                str(r) for r in cm if r not in _CONFUSION_GT_TYPES
+            ]
+            head_cells = "".join(f"<th>{_esc(c)}</th>" for c in col_order)
+            body_rows: list[str] = []
+            for gt_t in row_order:
+                row_vals = cm.get(gt_t) if isinstance(cm.get(gt_t), dict) else {}
+                cells = "".join(f"<td>{_esc(row_vals.get(c, 0))}</td>" for c in col_order)
+                body_rows.append(f'<tr class="cm-row"><th>{_esc(gt_t)}</th>{cells}</tr>')
+            failures_list = det.get("failures") or []
+            failures_html = (
+                f'<div class="reasons">{_esc("; ".join(str(x) for x in failures_list))}</div>'
+                if failures_list
+                else ""
+            )
+            det_section_html = (
+                f'<section class="det-summary">'
+                f'<div class="card-title">Error Detection Confusion Matrix '
+                f'(TP={_esc(det.get("tp", 0))}, FP={_esc(det.get("fp", 0))}, '
+                f'FN={_esc(det.get("fn", 0))}, TN={_esc(det.get("tn", 0))}, '
+                f'uncertain={_esc(det.get("uncertain_total", 0))})</div>'
+                f'{failures_html}'
+                f'<table class="cm-table"><thead><tr><th>GT \\ Pred</th>{head_cells}</tr></thead>'
+                f'<tbody>{"".join(body_rows)}</tbody></table>'
+                f'</section>'
+            )
+
     cards_html = "".join(
         [
             _summary_card(
@@ -1302,6 +2088,7 @@ def generate_qa_checklist_html(
                 cal,
                 f"rows={cal.get('rows_with_predictions', 0)} · ece={(cal.get('overall') or {}).get('ece')}",
             ),
+            det_card_html,
         ]
     )
 
@@ -1348,6 +2135,9 @@ def generate_qa_checklist_html(
   .qa-reason {{ display: block; width: 100%; margin-top: 4px; background: #0f1115; color: #e8eaed; border: 1px solid #3a4150; border-radius: 4px; padding: 3px; font-size: 11px; }}
   .qa-notes {{ display: block; width: 100%; margin-top: 4px; background: #0f1115; color: #e8eaed; border: 1px solid #3a4150; border-radius: 4px; padding: 4px; font-size: 11px; box-sizing: border-box; }}
   .live-counts {{ margin-left: auto; font-size: 12px; color: #cfd4dc; }}
+  .det-summary {{ background: #1a1d24; border: 1px solid #2b303a; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; overflow-x: auto; }}
+  .cm-table {{ margin-top: 8px; width: auto; min-width: 520px; }}
+  .cm-table th, .cm-table td {{ padding: 4px 8px; font-size: 11px; text-align: center; }}
 </style>
 </head>
 <body>
@@ -1360,6 +2150,7 @@ def generate_qa_checklist_html(
   </div>
 
   <div class="cards">{cards_html}</div>
+  {det_section_html}
 
   <div class="toolbar">
     <button type="button" data-filter="all">All ({len(gt.errors)})</button>
@@ -1512,6 +2303,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ssim-threshold", type=float, default=0.95, help="Minimum thumbnail SSIM (default: 0.95)")
     p.add_argument("--post-result-s", type=float, default=CLIP_POST_RESULT_S, help="Required post-result hold (default: 1.5s)")
     p.add_argument("--confidence-threshold", type=float, default=0.7, help="Confidence threshold for wrong_confident_rate")
+    p.add_argument("--decisions", default=None, help="Optional path to ErrorDecision JSON file")
+    p.add_argument("--match-tol-s", type=float, default=0.5, help="Timestamp match tolerance in seconds for error detection (default: 0.5)")
+    p.add_argument("--min-precision", type=float, default=None, help="Optional minimum error-detection precision threshold")
+    p.add_argument("--min-recall", type=float, default=None, help="Optional minimum error-detection recall threshold")
+    p.add_argument("--max-fpr", type=float, default=None, help="Optional maximum error-detection FPR threshold")
     p.add_argument("--html-out", default=None, help="Output path for eval_qa.html (default: <output_dir>/eval_qa.html)")
     p.add_argument("--no-html", action="store_true", help="Skip generating eval_qa.html")
     return p
@@ -1531,6 +2327,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         post_result_s=args.post_result_s,
         confidence_threshold=args.confidence_threshold,
         write_report=True,
+        decisions_path=args.decisions,
+        match_tol_s=args.match_tol_s,
+        min_precision=args.min_precision,
+        min_recall=args.min_recall,
+        max_fpr=args.max_fpr,
     )
     if not args.no_html:
         html_path = Path(args.html_out) if args.html_out else (out_dir / "eval_qa.html")
@@ -1543,6 +2344,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"(attached={cov['attached_count']}, flagged={cov['flagged_count']}, "
         f"needs_review={cov['needs_review_count']})"
     )
+    det = report["criteria"].get("error_detection", {})
+    if det.get("status") in {"evaluated", "pass", "fail"}:
+        fmt = lambda v: f"{v:.3f}" if isinstance(v, (int, float)) else "n/a"
+        print(
+            f"ErrorDetection[{det['status'].upper()}]: "
+            f"P={fmt(det.get('precision'))} R={fmt(det.get('recall'))} "
+            f"F1={fmt(det.get('f1'))} FPR={fmt(det.get('fpr'))} "
+            f"uncertain={fmt(det.get('uncertain_rate'))}"
+        )
     print(f"Report: {out_dir / 'eval_report.json'}")
     if not args.no_html:
         print(f"Checklist: {html_path}")

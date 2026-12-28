@@ -351,3 +351,148 @@ def extract_json(text: str) -> dict:
         if isinstance(obj, dict):
             return obj
     raise ValueError("No JSON object found in model output")
+
+
+# ---------- Narrow borderline-candidate verification helper ----------
+
+_NARROW_VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "verdict": {"type": "string", "enum": ["error", "non_error", "uncertain"]},
+        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "rally_continued": {"type": ["boolean", "null"]},
+        "suggested_result": {"type": ["string", "null"], "enum": ["wide", "long", "net", None]},
+        "reason": {"type": "string"},
+    },
+    "required": ["verdict", "confidence", "rally_continued", "suggested_result", "reason"],
+}
+_VALID_VERDICTS: frozenset[str] = frozenset({"error", "non_error", "uncertain"})
+_VALID_SUGGESTED_RESULTS: dict[str, str] = {
+    "wide": "wide",
+    "out_wide": "wide",
+    "long": "long",
+    "out_long": "long",
+    "net": "net",
+}
+
+
+def build_narrow_verification_prompt(candidate_info: dict[str, Any]) -> str:
+    """Build a focused prompt asking a VLM to tie-break one borderline error candidate."""
+    payload = json.dumps(candidate_info, indent=2, default=str)
+    return (
+        "You are verifying ONE borderline tennis error candidate from a short burst of "
+        "consecutive frames centered on the candidate event.\n"
+        f"Candidate metadata:\n{payload}\n\n"
+        "Answer ONLY with a JSON object with these exact keys:\n"
+        '{\n'
+        '  "verdict": "error" | "non_error" | "uncertain",\n'
+        '  "confidence": <number between 0.0 and 1.0>,\n'
+        '  "rally_continued": true | false | null,\n'
+        '  "suggested_result": "wide" | "long" | "net" | null,\n'
+        '  "reason": "<brief visual explanation>"\n'
+        '}\n'
+        "Strict honesty rules:\n"
+        '- Return "uncertain" whenever the ball is occluded, blurred, out of frame, or ambiguous.\n'
+        '- NEVER invent or guess an error without clear visual evidence of an out bounce or net hit.\n'
+        '- Set "rally_continued": true if the opponent returns the ball or play clearly continues.\n'
+        "Return ONLY the JSON object, nothing else."
+    )
+
+
+def verify_candidate_with_vlm(
+    vlm: Any,
+    frames: list[Any] | tuple[Any, ...],
+    candidate_info: dict[str, Any],
+    *,
+    max_frames: int = 8,
+) -> dict[str, Any] | None:
+    """Run narrow visual verification on one borderline candidate.
+
+    Returns a validated dict ``{"verdict", "confidence", "rally_continued",
+    "suggested_result", "reason"}``, or ``None`` gracefully when the VLM is
+    unavailable, frames are empty, parsing fails, or the call raises.
+    """
+    import math
+    import tempfile
+
+    if vlm is None or not callable(getattr(vlm, "generate", None)):
+        return None
+    if not frames:
+        return None
+
+    limit = max(1, int(max_frames))
+    if len(frames) > limit:
+        idxs = [
+            int(round(i * (len(frames) - 1) / float(limit - 1)))
+            for i in range(limit)
+        ] if limit > 1 else [len(frames) // 2]
+        selected = [frames[i] for i in idxs]
+    else:
+        selected = list(frames)
+
+    prompt = build_narrow_verification_prompt(candidate_info)
+
+    def _parse_output(raw_text: str) -> dict[str, Any] | None:
+        obj = extract_json(raw_text)
+        verdict = str(obj.get("verdict", "")).strip().lower()
+        if verdict not in _VALID_VERDICTS:
+            return None
+        raw_conf = obj.get("confidence", 0.0)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
+            conf = 0.0
+        else:
+            conf = max(0.0, min(1.0, float(raw_conf)))
+        raw_cont = obj.get("rally_continued")
+        rally_cont: bool | None = raw_cont if isinstance(raw_cont, bool) else None
+        raw_res = obj.get("suggested_result")
+        suggested_res: str | None = None
+        if isinstance(raw_res, str):
+            suggested_res = _VALID_SUGGESTED_RESULTS.get(raw_res.strip().lower())
+        raw_reason = obj.get("reason")
+        reason = str(raw_reason).strip()[:240] if raw_reason is not None else ""
+        return {
+            "verdict": verdict,
+            "confidence": conf,
+            "rally_continued": rally_cont,
+            "suggested_result": suggested_res,
+            "reason": reason,
+        }
+
+    try:
+        needs_tmp = any(not isinstance(item, (Path, str)) for item in selected)
+        if not needs_tmp:
+            img_paths = [Path(item) for item in selected]
+            text, _stats = vlm.generate(
+                prompt,
+                images=img_paths,
+                max_tokens=256,
+                temperature=0.0,
+                json_schema=_NARROW_VERIFY_SCHEMA,
+            )
+            return _parse_output(text)
+
+        import cv2
+
+        with tempfile.TemporaryDirectory(prefix="courtside_vlm_verify_") as tmpdir:
+            img_paths = []
+            for idx, item in enumerate(selected):
+                if isinstance(item, (Path, str)):
+                    img_paths.append(Path(item))
+                else:
+                    dest = Path(tmpdir) / f"f_{idx:02d}.jpg"
+                    ok, buf = cv2.imencode(".jpg", item, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    if not ok:
+                        return None
+                    dest.write_bytes(buf.tobytes())
+                    img_paths.append(dest)
+            text, _stats = vlm.generate(
+                prompt,
+                images=img_paths,
+                max_tokens=256,
+                temperature=0.0,
+                json_schema=_NARROW_VERIFY_SCHEMA,
+            )
+            return _parse_output(text)
+    except Exception:
+        return None

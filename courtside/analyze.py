@@ -316,6 +316,233 @@ def _clips_only(out_dir: Path, video_override: str | None, pre_s: float, post_s:
     return 0 if results else 1
 
 
+_REASON_CODE_TO_CLIP_FLAG: dict[str, str] = {
+    "ball_occluded_at_event": "ball_occluded_at_result",
+    "vlm_only_ball_occluded": "ball_occluded_at_result",
+    "insufficient_observed_frames": "ball_occluded_at_result",
+    "homography_unavailable_or_low_score": "result_not_visible",
+    "too_close_to_line_for_monocular_cv": "result_not_visible",
+    "camera_drift_detected": "result_not_visible",
+    "net_contact_unverified_no_homography": "result_not_visible",
+    "ambiguous_target_half": "result_not_visible",
+    "bounce_on_hitter_half": "result_not_visible",
+    "tracking_vlm_conflict": "multiple_errors_ambiguous",
+    "ambiguous_error_type": "multiple_errors_ambiguous",
+    "borderline_vlm_tiebreak_unresolved": "multiple_errors_ambiguous",
+    "player_identity_uncertain": "wrong_player",
+}
+
+
+def _decision_to_qa_flags(decision_dict: dict) -> tuple[list[str], str]:
+    """Map ErrorDecision reason_codes cleanly to valid CLIP_FLAG_REASONS + QA note."""
+    codes = [str(c) for c in (decision_dict.get("reason_codes") or []) if c]
+    if not codes and decision_dict.get("primary_reason"):
+        codes = [str(decision_dict["primary_reason"])]
+    mapped: list[str] = []
+    for code in codes:
+        flag = _REASON_CODE_TO_CLIP_FLAG.get(code, "other")
+        if flag not in mapped:
+            mapped.append(flag)
+    if not mapped:
+        mapped = ["other"]
+    dec_label = str(decision_dict.get("decision") or "uncertain")
+    note = f"error_verification:{dec_label} ({', '.join(codes) if codes else 'unspecified'})"
+    return mapped, note
+
+
+def verify_session_errors(
+    out_dir: Path,
+    analyses: list[ClipAnalysis],
+    session_doc: dict,
+    *,
+    ball_events: list | None = None,
+    kinematic_stops: list | None = None,
+    ball_observations: list | None = None,
+    serve_rows: list | None = None,
+    court_cal=None,
+    drift_ok: bool | None = None,
+    target_half=None,
+    bounce_clearances=None,
+    bounce_calls=None,
+    rally_continuations=None,
+    contact_infos=None,
+    player_identities=None,
+    point_contexts=None,
+    decision_model_path: Path | str | None = None,
+    decision_model=None,
+    vlm=None,
+    frames_by_candidate: dict | None = None,
+    clip_frames_map: dict | None = None,
+    dedupe_window_s: float = 0.5,
+    match_tol_s: float = 0.5,
+    low_fps: bool = False,
+) -> dict:
+    """Run opt-in Stage 1 + Stage 2 error verification for autonomous VLM mode.
+
+    Writes ``<out_dir>/error_decisions.json``, sets ``session_doc["error_verification"]``,
+    annotates matched ``session_doc["errors"]`` entries with optional verification
+    fields, and appends tracking-confirmed errors VLM missed.
+    """
+    from .tracking.error_decision import (
+        MODEL_SCHEMA_VERSION,
+        DecisionModelConfig,
+        decide_errors,
+        default_decision_model,
+    )
+    from .vlm import verify_candidate_with_vlm
+
+    if decision_model is not None:
+        cfg = decision_model.validate()
+    elif decision_model_path is not None:
+        cfg = DecisionModelConfig.load_json(decision_model_path)
+    else:
+        cfg = default_decision_model()
+
+    vlm_strokes: list[dict] = []
+    for analysis in analyses:
+        for st in analysis.strokes:
+            vlm_strokes.append(st.model_dump() if hasattr(st, "model_dump") else dict(st))
+
+    clips_meta = session_doc.get("clips") if isinstance(session_doc.get("clips"), list) else []
+
+    def _frames_for_candidate(candidate) -> list | None:
+        if frames_by_candidate and candidate.candidate_id in frames_by_candidate:
+            return list(frames_by_candidate[candidate.candidate_id])
+        if clip_frames_map:
+            for c_meta in clips_meta:
+                c_idx = c_meta.get("index")
+                c_an = c_meta.get("analysis") if isinstance(c_meta, dict) else None
+                if c_idx in clip_frames_map and isinstance(c_an, dict):
+                    lo = c_an.get("start_s")
+                    hi = c_an.get("end_s")
+                    if lo is not None and hi is not None and float(lo) <= candidate.t_event_s <= float(hi):
+                        return list(clip_frames_map[c_idx])
+        return None
+
+    def _tiebreaker(candidate, evidence, raw_p: float):
+        burst = _frames_for_candidate(candidate)
+        if not burst:
+            return None
+        info = {
+            "candidate_id": candidate.candidate_id,
+            "t_event_s": round(float(candidate.t_event_s), 3),
+            "proposed_result": candidate.proposed_result,
+            "raw_probability": round(float(raw_p), 4),
+            "observed_coverage": round(float(evidence.observed_coverage), 3),
+            "bounce_result_hint": evidence.bounce_result_hint,
+            "is_net_event": bool(evidence.is_net_event),
+        }
+        resp = verify_candidate_with_vlm(vlm, burst, info, max_frames=8)
+        if resp is None:
+            return None
+        if resp.get("rally_continued") is True:
+            return {"rally_continued": True, "reason": resp.get("reason") or "vlm_rally_continued"}
+        verdict = resp.get("verdict")
+        conf = float(resp.get("confidence", 0.5))
+        if verdict == "error":
+            return {"delta": 0.12 * conf, "reason": resp.get("reason") or "vlm_error"}
+        if verdict == "non_error":
+            return {"delta": -0.12 * conf, "reason": resp.get("reason") or "vlm_non_error"}
+        return None
+
+    decisions = decide_errors(
+        ball_events=ball_events,
+        kinematic_stops=kinematic_stops,
+        vlm_strokes=vlm_strokes,
+        serve_rows=serve_rows,
+        ball_observations=ball_observations,
+        court_cal=court_cal,
+        drift_ok=drift_ok,
+        target_half=target_half,
+        bounce_clearances=bounce_clearances,
+        bounce_calls=bounce_calls,
+        rally_continuations=rally_continuations,
+        contact_infos=contact_infos,
+        player_identities=player_identities,
+        point_contexts=point_contexts,
+        model=cfg,
+        vlm_tiebreaker=_tiebreaker if vlm is not None else None,
+        vlm_available=(vlm is not None),
+        dedupe_window_s=dedupe_window_s,
+        low_fps=low_fps,
+    )
+    decision_dicts = [d.to_dict() for d in decisions]
+
+    counts = {
+        "total": len(decision_dicts),
+        "confirmed_error": sum(1 for d in decision_dicts if d["decision"] == "confirmed_error"),
+        "rejected_non_error": sum(1 for d in decision_dicts if d["decision"] == "rejected_non_error"),
+        "uncertain": sum(1 for d in decision_dicts if d["decision"] == "uncertain"),
+    }
+    payload = {
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "model_version": cfg.model_version,
+        "counts": counts,
+        "decisions": decision_dicts,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    decisions_path = out_dir / "error_decisions.json"
+    decisions_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    # Annotate matching session errors[] entries and append tracking-confirmed misses.
+    err_list = list(session_doc.get("errors") or [])
+    used_err_idxs: set[int] = set()
+    added_count = 0
+
+    for dec in decision_dicts:
+        dec_times = [
+            float(dec[k]) for k in ("t_event_s", "t_contact_s") if dec.get(k) is not None
+        ]
+        best_idx: int | None = None
+        best_dt = float("inf")
+        for idx, entry in enumerate(err_list):
+            if idx in used_err_idxs:
+                continue
+            entry_t = entry.get("t_s")
+            if entry_t is None:
+                continue
+            for dt_ref in dec_times:
+                dt = abs(float(entry_t) - dt_ref)
+                if dt <= match_tol_s and dt < best_dt:
+                    best_dt = dt
+                    best_idx = idx
+
+        if best_idx is not None:
+            used_err_idxs.add(best_idx)
+            err_list[best_idx]["decision"] = dec["decision"]
+            err_list[best_idx]["decision_confidence"] = dec["confidence"]
+            err_list[best_idx]["reason_codes"] = list(dec["reason_codes"])
+            err_list[best_idx]["verification_sources"] = list(dec["stage1_sources"])
+        elif dec["decision"] == "confirmed_error":
+            err_list.append(
+                {
+                    "id": dec["candidate_id"],
+                    "t_s": dec["t_event_s"],
+                    "result": dec["result"],
+                    "outcome": dec["result"],
+                    "decision": dec["decision"],
+                    "decision_confidence": dec["confidence"],
+                    "reason_codes": list(dec["reason_codes"]),
+                    "verification_sources": list(dec["stage1_sources"]),
+                    "source": "error_verification",
+                }
+            )
+            used_err_idxs.add(len(err_list) - 1)
+            added_count += 1
+
+    if err_list:
+        session_doc["errors"] = err_list
+    summary = {
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "model_version": cfg.model_version,
+        "decisions_relpath": "error_decisions.json",
+        "counts": counts,
+        "tracking_only_added": added_count,
+    }
+    session_doc["error_verification"] = summary
+    return payload
+
+
 def _attach_chart(
     video: Path,
     manifest_path: Path,
@@ -329,6 +556,7 @@ def _attach_chart(
     allow_clip_download: bool = False,
     device: str = "auto",
     ball_model: Path | None = None,
+    decision_model_path: Path | None = None,
     player_name: str | None = None,
     tracked_shirt: str | None = None,
     player_shorts: str | None = None,
@@ -547,11 +775,14 @@ def _attach_chart(
         try:
             from .tracking import run_gpu_tracking
 
-            run_gpu_tracking(manifest, video, out_dir, device=device, model_weights=ball_model)
+            track_kwargs: dict = {"device": device, "model_weights": ball_model}
+            if decision_model_path is not None:
+                track_kwargs["decision_model_path"] = decision_model_path
+            run_gpu_tracking(manifest, video, out_dir, **track_kwargs)
         except Exception as e:
             _log(f"  ! GPU tracking failed ({type(e).__name__}: {e}) - continuing with Job 1 outputs")
         else:
-            for entry in entries:
+            for idx, entry in enumerate(entries):
                 eid = entry["error_id"]
                 ev_path = out_dir / "evidence_clips" / f"{eid}.mp4"
                 tr_path = out_dir / "tracking" / f"{eid}.json"
@@ -560,6 +791,37 @@ def _attach_chart(
                     entry["evidence_clip_url"] = f"evidence_clips/{eid}.mp4"
                 if tr_path.is_file() and tr_path.stat().st_size > 0:
                     entry["tracking_relpath"] = f"tracking/{eid}.json"
+                    try:
+                        tr_doc = json.loads(tr_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(tr_doc, dict):
+                        continue
+                    if isinstance(tr_doc.get("measured_taps"), dict):
+                        entry["tracking_measured_taps"] = tr_doc["measured_taps"]
+                    dec = tr_doc.get("error_decision")
+                    if isinstance(dec, dict):
+                        entry["error_decision"] = dec
+                        if dec.get("decision") in ("rejected_non_error", "uncertain"):
+                            mapped_reasons, note = _decision_to_qa_flags(dec)
+                            cur_reasons = list(entry.get("qa_reasons") or [])
+                            for r in mapped_reasons:
+                                if r not in cur_reasons:
+                                    cur_reasons.append(r)
+                            cur_notes = entry.get("qa_notes")
+                            merged_notes = f"{cur_notes}; {note}" if cur_notes else note
+                            entry["qa_reasons"] = cur_reasons
+                            entry["qa_notes"] = merged_notes
+                            entry["substituted"] = False
+                            qa_rec = qa_records[idx].model_copy(
+                                update={
+                                    "reasons": cur_reasons,
+                                    "notes": merged_notes,
+                                    "substituted": False,
+                                }
+                            )
+                            qa_records[idx] = qa_rec
+                            entry["qa"] = qa_rec.model_dump(mode="json")
 
     qa_path = save_qa_report(
         out_dir / "error_clips_qa.json",
@@ -724,6 +986,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ball-model", type=Path, default=None, metavar="ONNX",
                    help="TrackNetV4 ONNX model weights for --gpu-track "
                         "(overrides $COURTSIDE_TRACKNET_ONNX / $COURTSIDE_TRACKNET_WEIGHTS / auto-discovery)")
+    p.add_argument("--verify-errors", action="store_true", default=False,
+                   help="opt-in Stage 1 + Stage 2 error verification in autonomous VLM mode")
+    p.add_argument("--decision-model", type=Path, default=None, metavar="JSON",
+                   help="calibrated JSON decision model config for error verification")
     p.add_argument("--player-name", default=None, metavar="NAME",
                    help="tracked player full name (TEM Singles Player Identification)")
     p.add_argument("--tracked-shirt", "--player-shirt", dest="tracked_shirt", default=None, metavar="COLOR",
@@ -834,6 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_clip_download=args.allow_clip_download,
             device=args.device,
             ball_model=args.ball_model.expanduser().resolve() if args.ball_model else None,
+            decision_model_path=args.decision_model.expanduser().resolve() if args.decision_model else None,
             player_name=args.player_name,
             tracked_shirt=args.tracked_shirt,
             player_shorts=args.player_shorts,
@@ -1211,6 +1478,24 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as e:  # noqa: BLE001 - clip pre-cut must never kill the report
                     _log(f"  error clips failed ({type(e).__name__}: {e}) - continuing without")
             session_doc["errors"] = err_events
+        if args.verify_errors:
+            try:
+                verify_session_errors(
+                    out_dir,
+                    analyses,
+                    session_doc,
+                    decision_model_path=args.decision_model.expanduser().resolve() if args.decision_model else None,
+                    vlm=vlm,
+                    clip_frames_map={i: cf.frames for i, cf in enumerate(clips)},
+                )
+                ev_counts = session_doc.get("error_verification", {}).get("counts", {})
+                _log(
+                    f"  error verification: confirmed={ev_counts.get('confirmed_error', 0)}, "
+                    f"rejected={ev_counts.get('rejected_non_error', 0)}, "
+                    f"uncertain={ev_counts.get('uncertain', 0)}"
+                )
+            except Exception as e:  # noqa: BLE001 - opt-in verification must never kill the report
+                _log(f"  error verification failed ({type(e).__name__}: {e}) - continuing without")
         if args.heatmap:
             try:
                 from .court import build_courtmap

@@ -10,6 +10,8 @@ from courtside.tracking.court_geom import detect_court_calibration
 from courtside.tracking.measurements import build_7tap_measurement
 from courtside.tracking.point_segmenter import (
     PointEventInput,
+    PointStateMachine,
+    check_post_event_rally_continuation,
     classify_live_play_frames,
     detect_serve_direction,
     infer_serve_side,
@@ -154,3 +156,168 @@ def test_build_7tap_measurement_never_uses_wrist_proxy_and_abstains():
     assert taps_obs.strike_zone.value == 3 and taps_obs.strike_zone.uncertain is False
     assert taps_obs.wing.value == "FH" and taps_obs.wing.uncertain is False
     assert taps_obs.ball_received.value is None and taps_obs.ball_received.uncertain is True
+
+
+def test_let_serve_replays_current_serve_without_fault_or_advance():
+    fsm = PointStateMachine()
+    fsm.process(PointEventInput(kind="serve", t_s=1.0, player_id="P1", serve_court="deuce", outcome="let"))
+    assert fsm.state == "FIRST_SERVE"
+    assert fsm.result.first_serve_faults == 0
+    assert fsm.result.double_faults == 0
+    assert fsm.result.points_completed == 0
+    assert fsm.result.lets_replayed == 1
+    assert fsm.result.serves == []
+
+    # Replayed 1st serve faults -> SECOND_SERVE
+    fsm.process(PointEventInput(kind="serve", t_s=4.0, player_id="P1", serve_court="deuce", serve_missed=True))
+    assert fsm.state == "SECOND_SERVE"
+    assert fsm.result.first_serve_faults == 1
+
+    # Let on 2nd serve stays on SECOND_SERVE
+    fsm.process(PointEventInput(kind="serve", t_s=7.0, player_id="P1", serve_court="deuce", is_let=True))
+    assert fsm.state == "SECOND_SERVE"
+    assert fsm.result.double_faults == 0
+    assert fsm.result.lets_replayed == 2
+    assert fsm.result.points_completed == 0
+
+    # Replayed 2nd serve faults -> double fault linked to 1st fault
+    fsm.process(PointEventInput(kind="serve", t_s=10.0, player_id="P1", serve_court="deuce", serve_missed=True))
+    assert fsm.result.double_faults == 1
+    assert fsm.result.points_completed == 1
+    assert fsm.result.serves[1].double_fault is True
+    assert fsm.result.serves[1].first_serve_fault_ref == fsm.result.serves[0].serve_id
+
+
+def test_serve_debounce_ignores_duplicate_triggers():
+    events = [
+        PointEventInput(kind="serve", t_s=1.0, player_id="P1", serve_court="deuce", serve_missed=True),
+        # Duplicate trigger 0.8s later (< 2.0s debounce) must NOT trigger a double fault!
+        PointEventInput(kind="serve", t_s=1.8, player_id="P1", serve_court="deuce", serve_missed=True),
+        # Real 2nd serve 3.5s after 1st serve -> IN
+        PointEventInput(kind="serve", t_s=4.5, player_id="P1", serve_court="deuce", serve_missed=False),
+    ]
+    res = segment_points(events, min_serve_debounce_s=2.0)
+    assert res.debounced_serves == 1
+    assert res.first_serve_faults == 1
+    assert res.double_faults == 0
+    assert len(res.serves) == 2
+    assert res.serves[1].serve_number == 2 and res.serves[1].missed.value is False
+
+
+def test_ambiguous_first_serve_guard_prevents_silent_mislabeling():
+    fsm = PointStateMachine()
+    fsm.process(
+        PointEventInput(
+            kind="serve",
+            t_s=1.0,
+            player_id="P1",
+            serve_court="deuce",
+            serve_missed=None,
+            reason="ball_occluded",
+        )
+    )
+    assert fsm.state == "UNKNOWN_SERVE"
+    assert fsm.ambiguous_first_serve is True
+    assert fsm.result.ambiguous_events == 1
+
+    # Subsequent fault MUST record ambiguity instead of silently counting a clean 1st fault or DF
+    fsm.process(
+        PointEventInput(
+            kind="serve",
+            t_s=4.5,
+            player_id="P1",
+            serve_court="deuce",
+            serve_missed=True,
+        )
+    )
+    assert fsm.result.first_serve_faults == 0
+    assert fsm.result.double_faults == 0
+    assert fsm.result.ambiguous_events == 2
+    assert fsm.result.serves[1].missed.value is None
+    assert fsm.result.serves[1].missed.uncertain is True
+    assert fsm.result.serves[1].missed.reason == "ambiguous_first_serve_context"
+    assert fsm.result.serves[1].double_fault is False
+    assert fsm.state == "UNKNOWN_SERVE"
+
+    # Explicit point_end resets ambiguous_first_serve context cleanly for next point
+    fsm.process(PointEventInput(kind="point_end", t_s=6.0, player_id="P1"))
+    assert fsm.ambiguous_first_serve is False
+    assert fsm.state == "POINT_IDLE"
+
+    fsm.process(PointEventInput(kind="serve", t_s=9.0, player_id="P1", serve_court="ad", serve_missed=True))
+    assert fsm.result.first_serve_faults == 1
+    assert fsm.state == "SECOND_SERVE"
+
+    # Also test ambiguous 1st serve followed by an IN serve -> transitions to RALLY with ambiguity tag
+    fsm2 = PointStateMachine()
+    fsm2.process(PointEventInput(kind="serve", t_s=1.0, player_id="P1", serve_court="deuce", serve_missed=None))
+    fsm2.process(PointEventInput(kind="serve", t_s=4.0, player_id="P1", serve_court="deuce", serve_missed=False))
+    assert fsm2.state == "RALLY"
+    assert fsm2.result.serves[1].missed.reason == "ambiguous_first_serve_context"
+    assert fsm2.result.ambiguous_events == 2
+
+
+def test_classify_live_play_frames_widened_bounds_and_no_false_live():
+    positions = [
+        [(5.0, 22.0), (5.0, 1.0)],     # ball lost & motion_scores=None -> uncertain (NOT live!)
+        [(-2.2, 28.8), (13.1, -5.0)],  # widened x in [-2.5,13.5], y in [-5.5, 29.27] with ball_live -> live
+        [(-3.0, 22.0), (5.0, 1.0)],    # outside widened x bound -> downtime
+    ]
+    ball_obs = [
+        BallObservation(frame_idx=0, t_s=0.0, state="lost", source="s"),
+        BallObservation(frame_idx=1, t_s=0.1, state="observed", x_px=100.0, y_px=100.0, confidence=0.9, source="s"),
+        BallObservation(frame_idx=2, t_s=0.2, state="observed", x_px=100.0, y_px=100.0, confidence=0.9, source="s"),
+    ]
+    phases = classify_live_play_frames(positions, ball_obs, motion_scores=None)
+    assert phases == ["uncertain", "live", "downtime"]
+
+    # Active motion without ball observation still classifies live
+    phases_motion = classify_live_play_frames([[(5.0, 22.0), (5.0, 1.0)]], [], motion_scores=[0.45])
+    assert phases_motion == ["live"]
+
+
+def test_check_post_event_rally_continuation():
+    # Opposing-player stroke within 2.0s after candidate error -> continued=True
+    events = [
+        PointEventInput(kind="stroke", t_s=2.0, player_id="P1", outcome="out_long"),
+        PointEventInput(kind="stroke", t_s=2.9, player_id="opponent"),
+        PointEventInput(kind="point_end", t_s=4.5, player_id="opponent"),
+    ]
+    cont = check_post_event_rally_continuation(events, 0, max_window_s=2.0)
+    assert cont["continued"] is True
+    assert cont["continuation_event_idx"] == 1
+    assert cont["dt_s"] == 0.9
+    assert cont["reason"] == "opposing_player_stroke"
+
+    # Dict events with opposing half
+    dict_events = [
+        {"kind": "bounce", "t_s": 5.0, "half": "far"},
+        {"kind": "stroke", "t_s": 6.1, "half": "near"},
+    ]
+    cont_d = check_post_event_rally_continuation(dict_events, 0, max_window_s=2.0)
+    assert cont_d["continued"] is True
+    assert cont_d["continuation_event_idx"] == 1
+    assert cont_d["reason"] == "opposing_half_stroke"
+
+    # Terminated by point_end / downtime / new serve / outside window
+    end_events = [
+        PointEventInput(kind="stroke", t_s=2.0, player_id="P1", outcome="net"),
+        PointEventInput(kind="point_end", t_s=2.8, player_id="P1"),
+        PointEventInput(kind="stroke", t_s=3.2, player_id="opponent"),
+    ]
+    assert check_post_event_rally_continuation(end_events, 0)["continued"] is False
+
+    late_events = [
+        PointEventInput(kind="stroke", t_s=2.0, player_id="P1", outcome="out_wide"),
+        PointEventInput(kind="stroke", t_s=5.0, player_id="opponent"),
+    ]
+    assert check_post_event_rally_continuation(late_events, 0, max_window_s=2.0)["continued"] is False
+
+    new_serve_events = [
+        PointEventInput(kind="stroke", t_s=2.0, player_id="P1", outcome="out_wide"),
+        PointEventInput(kind="serve", t_s=3.5, player_id="opponent", serve_court="deuce", serve_missed=False),
+    ]
+    assert check_post_event_rally_continuation(new_serve_events, 0)["continued"] is False
+
+    # Out-of-bounds index
+    assert check_post_event_rally_continuation(events, 99)["continued"] is False
